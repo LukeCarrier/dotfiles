@@ -365,6 +365,7 @@ in
     jj-stack.source = ./skills/jj-stack/SKILL.md;
     nix.source = ./skills/nix/SKILL.md;
     pr-check-failure.source = ./skills/pr-check-failure/SKILL.md;
+    prose.source = ./skills/prose/SKILL.md;
     toon.source = ./skills/toon/SKILL.md;
     wireframing = {
       source = ./skills/wireframing/SKILL.md;
