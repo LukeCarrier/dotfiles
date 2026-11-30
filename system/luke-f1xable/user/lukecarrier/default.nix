@@ -12,6 +12,7 @@
     inputs.nix-flatpak.homeManagerModules.nix-flatpak
     inputs.sops-nix.homeManagerModules.sops
     inputs.vicinae.homeManagerModules.default
+    ../../../../component/nix/home.nix
     ../../../../component/shell-essential/shell-essential.nix
     ../../../../component/fonts/fonts.nix
     ../../../../component/readline/readline.nix

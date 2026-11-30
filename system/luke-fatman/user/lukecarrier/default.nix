@@ -14,6 +14,7 @@ in
 {
   imports = [
     inputs.sops-nix.homeManagerModules.sops
+    ../../../../component/nix/home.nix
     ../../../../employer/throwparty/throwparty.nix
     ../../../../platform/darwin/home.nix
     ../../../../component/shell-essential/shell-essential.nix

@@ -17,6 +17,7 @@ in
     inputs.vicinae.homeManagerModules.default
     inputs.nix-flatpak.homeManagerModules.nix-flatpak
     inputs.sops-nix.homeManagerModules.sops
+    ../../../../component/nix/home.nix
     ../../../../employer/emed/emed.nix
     ../../../../component/docker/docker.nix
     ../../../../component/shell-essential/shell-essential.nix

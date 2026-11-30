@@ -17,6 +17,7 @@ in
     inputs.hex.homeManagerModules.default
     inputs.nix-flatpak.homeManagerModules.nix-flatpak
     inputs.sops-nix.homeManagerModules.sops
+    ../../../../component/nix/home.nix
     ../../../../employer/throwparty/throwparty.nix
     ../../../../component/docker/docker.nix
     ../../../../component/shell-essential/shell-essential.nix

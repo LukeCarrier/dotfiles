@@ -14,6 +14,7 @@ in
   imports = [
     inputs.sops-nix.homeManagerModules.sops
     ../../../../platform/darwin/home.nix
+    ../../../../component/nix/home.nix
     ../../../../employer/emed/emed.nix
     ../../../../component/docker/docker.nix
     ../../../../component/helm/helm.nix
