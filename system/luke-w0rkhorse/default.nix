@@ -67,6 +67,8 @@
     unsafeAllowHibernation = true;
   };
 
+  dotfiles.graphical.responsiveness.zfsArcMax = 8 * 1024 * 1024 * 1024;
+
   # Resume must inspect the LUKS-backed swap LV before ZFS changes disk state.
   boot.initrd.systemd.services.zfs-import-w0rkhorse = {
     after = [ "systemd-hibernate-resume.service" ];

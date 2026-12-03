@@ -65,18 +65,7 @@
     unsafeAllowHibernation = true;
   };
 
-  boot.kernelParams = [ "zfs.zfs_arc_max=${toString (8 * 1024 * 1024 * 1024)}" ];
-
-  zramSwap = {
-    enable = true;
-    memoryPercent = 50;
-    algorithm = "zstd";
-  };
-
-  boot.kernel.sysctl = {
-    "vm.swappiness" = 150;
-    "vm.min_free_kbytes" = 262144;
-  };
+  dotfiles.graphical.responsiveness.zfsArcMax = 8 * 1024 * 1024 * 1024;
 
   # Resume must inspect the LUKS-backed swap LV before ZFS changes disk state.
   boot.initrd.systemd.services.zfs-import-c0nstruct = {
@@ -100,18 +89,6 @@
       enable = true;
       pools = [ "c0nstruct" ];
     };
-    scx-loader = {
-      enable = true;
-      config.default_sched = "scx_bpfland";
-    };
-  };
-
-  systemd.oomd.enableUserSlices = true;
-
-  systemd.user.slices."background".sliceConfig = {
-    CPUWeight = 10;
-    IOWeight = 30;
-    MemoryHigh = "16G";
   };
 
   boot.loader = {
