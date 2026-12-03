@@ -256,6 +256,9 @@
                 patches = (old.patches or [ ]) ++ [
                   ./package/airpods-handoff/pr-5.patch
                   ./package/airpods-handoff/refresh-audio-device.patch
+                  ./package/airpods-handoff/connect-audio-profile.patch
+                  ./package/airpods-handoff/local-playback-only.patch
+                  ./package/airpods-handoff/passive-reconnect.patch
                 ];
               });
             })

@@ -1,0 +1,486 @@
+diff --git a/bluez.h b/bluez.h
+new file mode 100644
+index 0000000..972b85b
+--- /dev/null
++++ b/bluez.h
+@@ -0,0 +1,55 @@
++#ifndef BLUEZ_H
++#define BLUEZ_H
++
++#include <QDBusArgument>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusObjectPath>
++#include <QString>
++#include <QVariantMap>
++
++namespace Bluez {
++    static const QString SERVICE = QStringLiteral("org.bluez");
++    static const QString DEVICE_INTERFACE = QStringLiteral("org.bluez.Device1");
++
++    // The AirPods' end of A2DP. Connecting it brings up the PipeWire sink.
++    static const QString A2DP_SINK_UUID = QStringLiteral("0000110b-0000-1000-8000-00805f9b34fb");
++
++    // BlueZ object path of the device with the given address, or an empty string.
++    inline QString findDevicePath(const QString &address) {
++        const QDBusMessage call = QDBusMessage::createMethodCall(
++            SERVICE, QStringLiteral("/"), QStringLiteral("org.freedesktop.DBus.ObjectManager"),
++            QStringLiteral("GetManagedObjects"));
++        const QDBusMessage reply = QDBusConnection::systemBus().call(call);
++        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
++            return QString();
++        }
++
++        QString found;
++        const QDBusArgument objects = reply.arguments().constFirst().value<QDBusArgument>();
++        objects.beginMap();
++        while (!objects.atEnd()) {
++            QDBusObjectPath path;
++            objects.beginMapEntry();
++            objects >> path;
++            objects.beginMap();
++            while (!objects.atEnd()) {
++                QString interface;
++                QVariantMap properties;
++                objects.beginMapEntry();
++                objects >> interface >> properties;
++                objects.endMapEntry();
++                if (interface == DEVICE_INTERFACE &&
++                    properties.value(QStringLiteral("Address")).toString().compare(address, Qt::CaseInsensitive) == 0) {
++                    found = path.path();
++                }
++            }
++            objects.endMap();
++            objects.endMapEntry();
++        }
++        objects.endMap();
++        return found;
++    }
++}
++
++#endif // BLUEZ_H
+diff --git a/main.cpp b/main.cpp
+index 3f771ff..781f204 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -5,7 +5,12 @@
+ #include <QBluetoothAddress>
+ #include <QTimer>
+ #include <QDateTime>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <iostream>
++#include "bluez.h"
+ #include "packets.h"
+ #include "media/mediacontroller.h"
+ 
+@@ -33,6 +38,10 @@ public:
+         media = new MediaController(deviceMac, this);
+         connect(media, &MediaController::playbackStarted, this, &AirPodsHandoff::onPlaybackStarted);
+ 
++        handoffTimer = new QTimer(this);
++        handoffTimer->setInterval(250);
++        connect(handoffTimer, &QTimer::timeout, this, &AirPodsHandoff::pollHandoff);
++
+         // Setup keepalive timer to detect dead connections
+         keepaliveTimer = new QTimer(this);
+         connect(keepaliveTimer, &QTimer::timeout, this, &AirPodsHandoff::checkNotificationHealth);
+@@ -76,6 +85,7 @@ private slots:
+         if (data.startsWith(Packets::Connection::FEATURES_ACK)) {
+             std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Received FEATURES_ACK - requesting notifications" << std::endl;
+             socket->write(Packets::Connection::REQUEST_NOTIFICATIONS);
++            aacpReady = true;
+ 
+             // Start tracking notification health from now
+             lastNotificationTime = QDateTime::currentMSecsSinceEpoch();
+@@ -105,12 +115,7 @@ private slots:
+                 if (newSource.type == Packets::AudioSource::NONE) {
+                     if (shouldReclaimOnNone) {
+                         std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device released audio - reclaiming" << std::endl;
+-
+-                        if (socket && socket->isOpen()) {
+-                            socket->write(Packets::OwnsConnection::CLAIM);
+-                            media->reclaimAudioStream();
+-                        }
+-
++                        startHandoff();
+                         shouldReclaimOnNone = false;  // Reset flag
+                     }
+                 }
+@@ -140,10 +145,10 @@ private slots:
+     }
+ 
+     void onPlaybackStarted() {
+-        // If socket is not connected, we can't do handoff - just try to force reclaim audio
++        // Without the control channel we can't claim, but the stream may still be restarted
+         if (!isSocketConnected()) {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Playback started but socket disconnected - forcing audio reclaim" << std::endl;
+-            media->reclaimAudioStream();
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Playback started but socket disconnected" << std::endl;
++            startHandoff();
+             return;
+         }
+ 
+@@ -164,22 +169,14 @@ private slots:
+             std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Playback started - no AUDIO_SOURCE info yet, claiming proactively" << std::endl;
+         }
+ 
+-        // Claim ownership and reclaim audio stream
+-        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Sending OWNS_CONNECTION (claim)" << std::endl;
+-        qint64 written = socket->write(Packets::OwnsConnection::CLAIM);
+-        if (written == -1) {
+-            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to send OWNS_CONNECTION" << std::endl;
+-        } else {
+-            // The other device can report NONE in response to this claim.
+-            shouldReclaimOnNone = false;
+-        }
+-        media->reclaimAudioStream();
++        startHandoff();
+     }
+ 
+     void onDisconnected() {
+         std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Socket disconnected!" << std::endl;
+ 
+         // Clear state since we can't get updates anymore
++        aacpReady = false;
+         currentSource = Packets::AudioSource::Info();
+         lastActiveSource = Packets::AudioSource::Info();
+         shouldReclaimOnNone = false;
+@@ -308,6 +305,126 @@ private slots:
+     }
+ 
+ private:
++    // A claim moves the AirPods away from the other device, so only send it once
++    // this machine has an A2DP sink for them to play from.
++    void startHandoff() {
++        // Players can report Playing twice in a row; don't restart the stream for the second
++        if (handoffPending || QDateTime::currentMSecsSinceEpoch() - handoffFinishedAt < 5000) {
++            return;
++        }
++
++        handoffPending = true;
++        handoffStartedAt = QDateTime::currentMSecsSinceEpoch();
++        audioReadyAt = 0;
++        a2dpProfileRequested = false;
++
++        media->refreshAudioDevice();
++        if (!media->hasCard()) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] No audio profile connected - connecting A2DP" << std::endl;
++            connectAudioProfile();
++            if (!handoffPending) {
++                return;
++            }
++        }
++
++        handoffTimer->start();
++        pollHandoff();
++    }
++
++    void connectAudioProfile() {
++        const QString path = bluezDevicePath();
++        if (path.isEmpty()) {
++            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] BlueZ doesn't know the AirPods, cannot connect A2DP" << std::endl;
++            abandonHandoff();
++            return;
++        }
++
++        QDBusMessage call = QDBusMessage::createMethodCall(Bluez::SERVICE, path, Bluez::DEVICE_INTERFACE, "ConnectProfile");
++        call << Bluez::A2DP_SINK_UUID;
++        auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(call, 30000), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *finished) {
++            finished->deleteLater();
++            const QDBusPendingReply<> reply = *finished;
++            if (!handoffPending || !reply.isError()) {
++                return;
++            }
++
++            // BlueZ refuses while another connection to the device is being set up
++            if (reply.error().name() == "org.bluez.Error.InProgress") {
++                QTimer::singleShot(1000, this, [this]() {
++                    media->refreshAudioDevice();
++                    if (handoffPending && !media->hasCard()) {
++                        connectAudioProfile();
++                    }
++                });
++                return;
++            }
++
++            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to connect A2DP: "
++                      << reply.error().message().toStdString() << std::endl;
++            abandonHandoff();
++        });
++    }
++
++    void pollHandoff() {
++        if (!handoffPending) {
++            handoffTimer->stop();
++            return;
++        }
++
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        media->refreshAudioDevice();
++        if (!media->hasSink()) {
++            // WirePlumber restores the card's last profile, which may be "off"
++            if (media->hasCard() && !a2dpProfileRequested && now - handoffStartedAt >= 2000) {
++                a2dpProfileRequested = true;
++                media->activateA2dpProfile();
++            }
++            if (now - handoffStartedAt >= 20000) {
++                std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Timed out waiting for the AirPods' audio sink" << std::endl;
++                abandonHandoff();
++            }
++            return;
++        }
++
++        if (audioReadyAt == 0) {
++            audioReadyAt = now;
++        }
++        // Connecting A2DP brings the link up; give the control channel a moment to follow
++        if (!aacpReady && now - audioReadyAt < 8000) {
++            return;
++        }
++
++        handoffPending = false;
++        handoffTimer->stop();
++        handoffFinishedAt = now;
++
++        if (aacpReady && isSocketConnected()) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Sending OWNS_CONNECTION (claim)" << std::endl;
++            if (socket->write(Packets::OwnsConnection::CLAIM) == -1) {
++                std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to send OWNS_CONNECTION" << std::endl;
++            } else {
++                // The other device can report NONE in response to this claim.
++                shouldReclaimOnNone = false;
++            }
++        } else {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Control channel not ready - restarting the stream without claiming" << std::endl;
++        }
++        media->reclaimAudioStream();
++    }
++
++    void abandonHandoff() {
++        handoffPending = false;
++        handoffTimer->stop();
++    }
++
++    QString bluezDevicePath() {
++        if (devicePath.isEmpty()) {
++            devicePath = Bluez::findDevicePath(airpodsMac);
++        }
++        return devicePath;
++    }
++
+     void connectToAirPods() {
+         std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connecting to AirPods..." << std::endl;
+ 
+@@ -316,6 +433,7 @@ private:
+             socket->disconnect();
+             socket->deleteLater();
+         }
++        aacpReady = false;
+ 
+         socket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol, this);
+ 
+@@ -332,12 +450,20 @@ private:
+     }
+ 
+     QString airpodsMac;
++    QString devicePath;  // BlueZ object path, looked up on first use
+     QByteArray localMac;
+     QBluetoothSocket *socket = nullptr;
+     MediaController *media = nullptr;
+     Packets::AudioSource::Info currentSource;
+     Packets::AudioSource::Info lastActiveSource;
++    bool aacpReady = false;  // Handshake done and notifications requested
+     bool shouldReclaimOnNone = false;  // Set to true when another device takes audio from us
++    bool handoffPending = false;
++    bool a2dpProfileRequested = false;
++    qint64 handoffStartedAt = 0;
++    qint64 audioReadyAt = 0;  // When the A2DP sink appeared during a handoff
++    qint64 handoffFinishedAt = 0;
++    QTimer *handoffTimer = nullptr;
+     int reconnectAttempts = 0;  // Track reconnection attempts for exponential backoff
+     QTimer *reconnectTimer = nullptr;  // Timer for reconnection attempts
+     QTimer *keepaliveTimer = nullptr;  // Timer to check notification health
+diff --git a/media/mediacontroller.cpp b/media/mediacontroller.cpp
+index 8e0e66b..c277127 100644
+--- a/media/mediacontroller.cpp
++++ b/media/mediacontroller.cpp
+@@ -60,6 +60,30 @@ void MediaController::reclaimAudioStream()
+     }
+ }
+ 
++bool MediaController::activateA2dpProfile()
++{
++    refreshAudioDevice();
++
++    if (cardName.isEmpty()) {
++        std::cerr << "[" << getTimestamp().toStdString() << "] [Media] No card name, cannot select an A2DP profile" << std::endl;
++        return false;
++    }
++
++    const PulseAudio::CardProfiles profiles = PulseAudio::getCardProfiles(cardName);
++    const QString a2dp = PulseAudio::pickProfile(profiles, {"a2dp-sink", "a2dp_sink"}, "a2dp-sink");
++    if (a2dp.isEmpty()) {
++        std::cerr << "[" << getTimestamp().toStdString() << "] [Media] Card " << cardName.toStdString() << " has no A2DP profile" << std::endl;
++        return false;
++    }
++    if (profiles.active == a2dp) {
++        return true;
++    }
++
++    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Switching " << cardName.toStdString()
++              << " from " << profiles.active.toStdString() << " to " << a2dp.toStdString() << std::endl;
++    return PulseAudio::setProfile(cardName, a2dp);
++}
++
+ void MediaController::cycleProfiles()
+ {
+     refreshAudioDevice();
+@@ -69,17 +93,26 @@ void MediaController::cycleProfiles()
+         return;
+     }
+ 
+-    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Cycling profiles: HFP -> A2DP" << std::endl;
++    const PulseAudio::CardProfiles profiles = PulseAudio::getCardProfiles(cardName);
++    const QString hfp = PulseAudio::pickProfile(
++        profiles, {"headset-head-unit", "handsfree_head_unit", "headset_head_unit"}, "headset-head-unit");
++    // Return to the codec that was in use rather than PipeWire's default
++    const QString a2dp = profiles.active.startsWith("a2dp")
++        ? profiles.active
++        : PulseAudio::pickProfile(profiles, {"a2dp-sink", "a2dp_sink"}, "a2dp-sink");
++    if (hfp.isEmpty() || a2dp.isEmpty()) {
++        std::cerr << "[" << getTimestamp().toStdString() << "] [Media] Card " << cardName.toStdString()
++                  << " lacks an HFP or A2DP profile, cannot cycle profiles" << std::endl;
++        return;
++    }
+ 
+-    // Switch to HFP
+-    PulseAudio::setProfile(cardName, "handsfree_head_unit");
+-    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Switched to HFP" << std::endl;
++    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Cycling profiles: " << hfp.toStdString()
++              << " -> " << a2dp.toStdString() << std::endl;
+ 
++    PulseAudio::setProfile(cardName, hfp);
+     QThread::msleep(200);
+-
+-    // Switch to A2DP
+-    PulseAudio::setProfile(cardName, "a2dp_sink");
+-    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Switched to A2DP - handoff complete" << std::endl;
++    PulseAudio::setProfile(cardName, a2dp);
++    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Profiles cycled - handoff complete" << std::endl;
+ }
+ 
+ void MediaController::pauseAllMedia()
+diff --git a/media/mediacontroller.h b/media/mediacontroller.h
+index 08354f0..2a66164 100644
+--- a/media/mediacontroller.h
++++ b/media/mediacontroller.h
+@@ -21,6 +21,15 @@ class MediaController : public QObject {
+ public:
+     explicit MediaController(const QString &deviceMac, QObject *parent = nullptr);
+ 
++    // Re-read the AirPods' card and sink; BlueZ and PipeWire add and remove them as profiles connect
++    void refreshAudioDevice();
++
++    bool hasCard() const { return !cardName.isEmpty(); }
++    bool hasSink() const { return !sinkName.isEmpty(); }
++
++    // Select an A2DP profile on the card, e.g. after it was left on "off"
++    bool activateA2dpProfile();
++
+     // Cycle profiles to force audio stream reclaim (fallback method)
+     void cycleProfiles();
+ 
+@@ -43,7 +52,6 @@ private slots:
+     void onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+ private:
+-    void refreshAudioDevice();
+     QString deviceMac;
+     QString cardName;
+     QString sinkName;
+diff --git a/media/pulseaudio.h b/media/pulseaudio.h
+index df000db..88631ad 100644
+--- a/media/pulseaudio.h
++++ b/media/pulseaudio.h
+@@ -4,9 +4,62 @@
+ #include <QString>
+ #include <QProcess>
+ #include <QRegularExpression>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <algorithm>
+ 
+ class PulseAudio {
+ public:
++    struct CardProfiles {
++        QString active;
++        QStringList available;  // Highest priority first
++    };
++
++    static CardProfiles getCardProfiles(const QString &cardName) {
++        CardProfiles result;
++        const QJsonArray cards = listJson("cards");
++        for (const QJsonValue &value : cards) {
++            const QJsonObject card = value.toObject();
++            if (card.value("name").toString() != cardName) {
++                continue;
++            }
++
++            result.active = card.value("active_profile").toString();
++            QList<QPair<int, QString>> ranked;
++            const QJsonObject profiles = card.value("profiles").toObject();
++            for (auto it = profiles.begin(); it != profiles.end(); ++it) {
++                const QJsonObject profile = it.value().toObject();
++                if (profile.value("available").toBool(true)) {
++                    ranked.append({profile.value("priority").toInt(), it.key()});
++                }
++            }
++            std::sort(ranked.begin(), ranked.end(),
++                      [](const auto &a, const auto &b) { return a.first > b.first; });
++            for (const auto &entry : ranked) {
++                result.available << entry.second;
++            }
++            break;
++        }
++        return result;
++    }
++
++    // PipeWire and PulseAudio name Bluetooth profiles differently ("a2dp-sink" vs
++    // "a2dp_sink"), and PipeWire adds per-codec variants ("a2dp-sink-aac").
++    static QString pickProfile(const CardProfiles &profiles, const QStringList &preferred, const QString &prefix) {
++        for (const QString &name : preferred) {
++            if (profiles.available.contains(name)) {
++                return name;
++            }
++        }
++        for (const QString &name : profiles.available) {
++            if (name.startsWith(prefix)) {
++                return name;
++            }
++        }
++        return QString();
++    }
++
+     static bool setProfile(const QString &cardName, const QString &profileName) {
+         QProcess process;
+         process.start("pactl", QStringList() << "set-card-profile" << cardName << profileName);
+@@ -129,6 +182,14 @@ public:
+ 
+         return false;
+     }
++
++private:
++    static QJsonArray listJson(const QString &type) {
++        QProcess process;
++        process.start("pactl", QStringList() << "--format=json" << "list" << type);
++        process.waitForFinished();
++        return QJsonDocument::fromJson(process.readAllStandardOutput()).array();
++    }
+ };
+ 
+ #endif // PULSEAUDIO_H

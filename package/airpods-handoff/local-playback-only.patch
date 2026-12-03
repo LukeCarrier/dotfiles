@@ -1,0 +1,548 @@
+diff --git a/main.cpp b/main.cpp
+index 781f204..4b5dd4a 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -9,6 +9,7 @@
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
++#include <QHash>
+ #include <iostream>
+ #include "bluez.h"
+ #include "packets.h"
+@@ -42,6 +43,10 @@ public:
+         handoffTimer->setInterval(250);
+         connect(handoffTimer, &QTimer::timeout, this, &AirPodsHandoff::pollHandoff);
+ 
++        playbackCheckTimer = new QTimer(this);
++        playbackCheckTimer->setInterval(500);
++        connect(playbackCheckTimer, &QTimer::timeout, this, &AirPodsHandoff::checkPlaybackCandidates);
++
+         // Setup keepalive timer to detect dead connections
+         keepaliveTimer = new QTimer(this);
+         connect(keepaliveTimer, &QTimer::timeout, this, &AirPodsHandoff::checkNotificationHealth);
+@@ -104,72 +109,71 @@ private slots:
+                 std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Audio source: " << newSource.deviceMac.toHex().toStdString()
+                          << " (" << typeStr.toStdString() << ")" << std::endl;
+ 
+-                // Check if another device took audio from us
+-                bool weHadAudio = lastActiveSource.isValid &&
+-                                  lastActiveSource.deviceMac == localMac;
+-
+                 bool otherDeviceHasAudio = newSource.type != Packets::AudioSource::NONE &&
+                                           newSource.deviceMac != localMac;
+ 
+-                // Handle NONE: if another device took audio from us and then released it, reclaim
++                // Handle NONE: only take the AirPods back if something is still playing here
+                 if (newSource.type == Packets::AudioSource::NONE) {
+                     if (shouldReclaimOnNone) {
+-                        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device released audio - reclaiming" << std::endl;
+-                        startHandoff();
+-                        shouldReclaimOnNone = false;  // Reset flag
++                        shouldReclaimOnNone = false;
++                        if (media->localMediaPlaying()) {
++                            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device released audio and Linux is still playing - reclaiming" << std::endl;
++                            startHandoff();
++                        }
+                     }
+                 }
+-                // Another device has audio
+                 else if (otherDeviceHasAudio) {
+-                    // If we had audio and another device took it, pause and mark for reclaim
+-                    if (weHadAudio) {
+-                        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device took audio from us - pausing Linux" << std::endl;
+-                        media->pauseAllMedia();
+-                        shouldReclaimOnNone = true;  // Reclaim when they release
+-                    }
+-                    // If Linux has any active audio (MPRIS or Discord/games), mark for reclaim
+-                    else if (media->isMediaPlaying() || media->hasActiveAudio()) {
+-                        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device has audio and Linux has active audio - marking for reclaim" << std::endl;
+-                        media->pauseAllMedia();  // Try to pause MPRIS players if any
+-                        shouldReclaimOnNone = true;  // Reclaim when they release
+-                    }
++                    onRemoteTookAudio();
+                 }
+ 
+                 currentSource = newSource;
+-                // A switch can report NONE between the old and new active sources.
+-                if (newSource.type != Packets::AudioSource::NONE) {
+-                    lastActiveSource = newSource;
+-                }
+             }
+         }
+     }
+ 
+-    void onPlaybackStarted() {
+-        // Without the control channel we can't claim, but the stream may still be restarted
+-        if (!isSocketConnected()) {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Playback started but socket disconnected" << std::endl;
+-            startHandoff();
+-            return;
++    void onPlaybackStarted(const QString &service) {
++        if (currentSource.isValid && currentSource.type != Packets::AudioSource::NONE) {
++            if (currentSource.deviceMac == localMac) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] We already own audio, no handoff needed" << std::endl;
++                return;
++            }
++            if (currentSource.type == Packets::AudioSource::CALL) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device is on a call - leaving the AirPods with it" << std::endl;
++                return;
++            }
+         }
+ 
+-        // Check if we need to reclaim audio
+-        if (currentSource.isValid) {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Comparing MACs - Current: " << currentSource.deviceMac.toHex().toStdString()
+-                     << ", Local: " << localMac.toHex().toStdString() << std::endl;
++        // The player's stream can start a moment after it reports Playing
++        playbackCandidates.insert(service, QDateTime::currentMSecsSinceEpoch() + 3000);
++        checkPlaybackCandidates();
++    }
+ 
+-            if (currentSource.type != Packets::AudioSource::NONE && currentSource.deviceMac == localMac) {
+-                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] We already own audio, no handoff needed" << std::endl;
++    void checkPlaybackCandidates() {
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        for (auto it = playbackCandidates.begin(); it != playbackCandidates.end();) {
++            if (media->playerHasLocalAudio(it.key())) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] " << it.key().toStdString()
++                          << " is playing through this machine - taking the AirPods" << std::endl;
++                playbackCandidates.clear();
++                playbackCheckTimer->stop();
++                startHandoff();
+                 return;
+             }
+ 
+-            if (currentSource.type != Packets::AudioSource::NONE) {
+-                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device has audio - reclaiming" << std::endl;
++            if (now >= it.value()) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] " << it.key().toStdString()
++                          << " reports Playing but has no audio stream here (playing on another device?) - ignoring" << std::endl;
++                it = playbackCandidates.erase(it);
++            } else {
++                ++it;
+             }
+-        } else {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Playback started - no AUDIO_SOURCE info yet, claiming proactively" << std::endl;
+         }
+ 
+-        startHandoff();
++        if (playbackCandidates.isEmpty()) {
++            playbackCheckTimer->stop();
++        } else if (!playbackCheckTimer->isActive()) {
++            playbackCheckTimer->start();
++        }
+     }
+ 
+     void onDisconnected() {
+@@ -178,7 +182,6 @@ private slots:
+         // Clear state since we can't get updates anymore
+         aacpReady = false;
+         currentSource = Packets::AudioSource::Info();
+-        lastActiveSource = Packets::AudioSource::Info();
+         shouldReclaimOnNone = false;
+         lastNotificationTime = 0;  // Reset notification tracking
+ 
+@@ -305,6 +308,31 @@ private slots:
+     }
+ 
+ private:
++    // Another device started playing or took a call.
++    void onRemoteTookAudio() {
++        if (remoteTakeoverCheckPending || !media->localMediaPlaying()) {
++            return;
++        }
++
++        // A player handing playback to another device (e.g. Spotify Connect) keeps reporting
++        // Playing, but stops its local stream shortly after; let that settle before pausing.
++        remoteTakeoverCheckPending = true;
++        QTimer::singleShot(750, this, [this]() {
++            remoteTakeoverCheckPending = false;
++            const bool otherDeviceHasAudio = currentSource.isValid &&
++                                             currentSource.type != Packets::AudioSource::NONE &&
++                                             currentSource.deviceMac != localMac;
++            if (!otherDeviceHasAudio) {
++                return;
++            }
++
++            if (media->pauseLocalMedia() > 0) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device took audio - paused Linux playback" << std::endl;
++                shouldReclaimOnNone = true;
++            }
++        });
++    }
++
+     // A claim moves the AirPods away from the other device, so only send it once
+     // this machine has an A2DP sink for them to play from.
+     void startHandoff() {
+@@ -455,9 +483,11 @@ private:
+     QBluetoothSocket *socket = nullptr;
+     MediaController *media = nullptr;
+     Packets::AudioSource::Info currentSource;
+-    Packets::AudioSource::Info lastActiveSource;
+     bool aacpReady = false;  // Handshake done and notifications requested
+-    bool shouldReclaimOnNone = false;  // Set to true when another device takes audio from us
++    bool shouldReclaimOnNone = false;  // Another device took audio while Linux was playing
++    bool remoteTakeoverCheckPending = false;
++    QHash<QString, qint64> playbackCandidates;  // Players that reported Playing -> deadline to start a stream
++    QTimer *playbackCheckTimer = nullptr;
+     bool handoffPending = false;
+     bool a2dpProfileRequested = false;
+     qint64 handoffStartedAt = 0;
+diff --git a/media/mediacontroller.cpp b/media/mediacontroller.cpp
+index c277127..423c8f7 100644
+--- a/media/mediacontroller.cpp
++++ b/media/mediacontroller.cpp
+@@ -1,5 +1,45 @@
+ #include "mediacontroller.h"
+ 
++#include <QFile>
++
++namespace {
++    const QString MPRIS_PREFIX = QStringLiteral("org.mpris.MediaPlayer2.");
++    // playerctld mirrors whichever player is active; acting on it would act twice
++    const QString PLAYERCTLD = QStringLiteral("org.mpris.MediaPlayer2.playerctld");
++
++    struct ProcessIdentity {
++        QString cgroup;
++        QString flatpakAppId;
++    };
++
++    // Desktop apps each run in their own systemd scope, so a player's D-Bus connection
++    // and its audio stream can belong to different processes of the same app.
++    ProcessIdentity processIdentity(qint64 pid) {
++        ProcessIdentity identity;
++        if (pid <= 0) {
++            return identity;
++        }
++
++        QFile file(QStringLiteral("/proc/%1/cgroup").arg(pid));
++        if (!file.open(QIODevice::ReadOnly)) {
++            return identity;
++        }
++        for (const QByteArray &line : file.readAll().split('\n')) {
++            if (line.startsWith("0::")) {
++                identity.cgroup = QString::fromUtf8(line.mid(3)).trimmed();
++                break;
++            }
++        }
++
++        static const QRegularExpression flatpakScope(QStringLiteral("/(?:app-)?flatpak-(.+)-\\d+\\.scope$"));
++        const QRegularExpressionMatch match = flatpakScope.match(identity.cgroup);
++        if (match.hasMatch()) {
++            identity.flatpakAppId = match.captured(1);
++        }
++        return identity;
++    }
++}
++
+ MediaController::MediaController(const QString &deviceMac, QObject *parent)
+     : QObject(parent), deviceMac(deviceMac)
+ {
+@@ -12,7 +52,7 @@ MediaController::MediaController(const QString &deviceMac, QObject *parent)
+         "org.freedesktop.DBus.Properties",
+         "PropertiesChanged",
+         this,
+-        SLOT(onPropertiesChanged(QString,QVariantMap,QStringList)));
++        SLOT(onPropertiesChanged(QString,QVariantMap,QStringList,QDBusMessage)));
+ }
+ 
+ void MediaController::refreshAudioDevice()
+@@ -115,67 +155,138 @@ void MediaController::cycleProfiles()
+     std::cout << "[" << getTimestamp().toStdString() << "] [Media] Profiles cycled - handoff complete" << std::endl;
+ }
+ 
+-void MediaController::pauseAllMedia()
++QStringList MediaController::playingPlayers()
+ {
+-    QDBusConnection bus = QDBusConnection::sessionBus();
+-    QStringList services = bus.interface()->registeredServiceNames().value();
++    QStringList playing;
++    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
++    if (!bus) {
++        return playing;
++    }
+ 
+-    int pausedCount = 0;
++    const QStringList services = bus->registeredServiceNames().value();
+     for (const QString &service : services) {
+-        if (!service.startsWith("org.mpris.MediaPlayer2.")) continue;
++        if (!service.startsWith(MPRIS_PREFIX) || service == PLAYERCTLD) continue;
+ 
+         QDBusInterface iface(service, "/org/mpris/MediaPlayer2",
+-                           "org.mpris.MediaPlayer2.Player", bus);
++                           "org.mpris.MediaPlayer2.Player", QDBusConnection::sessionBus());
+         if (!iface.isValid()) continue;
+ 
+-        QDBusReply<void> reply = iface.call("Pause");
+-        if (reply.isValid()) {
+-            pausedCount++;
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Media] Paused: " << service.toStdString() << std::endl;
++        if (iface.property("PlaybackStatus").toString() == "Playing") {
++            playing << service;
+         }
+     }
++    return playing;
++}
+ 
+-    if (pausedCount > 0) {
+-        std::cout << "[" << getTimestamp().toStdString() << "] [Media] Paused " << pausedCount << " player(s)" << std::endl;
++QString MediaController::mprisNameFor(const QString &uniqueName)
++{
++    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
++    if (!bus) {
++        return uniqueName;
++    }
++
++    const QStringList services = bus->registeredServiceNames().value();
++    for (const QString &service : services) {
++        if (service.startsWith(MPRIS_PREFIX) && bus->serviceOwner(service).value() == uniqueName) {
++            return service;
++        }
+     }
++    return uniqueName;
+ }
+ 
+-bool MediaController::isMediaPlaying()
++bool MediaController::playerHasLocalAudio(const QString &service)
+ {
+-    QDBusConnection bus = QDBusConnection::sessionBus();
+-    QStringList services = bus.interface()->registeredServiceNames().value();
++    return playerHasLocalAudio(service, PulseAudio::activeStreamOwners());
++}
+ 
+-    for (const QString &service : services) {
+-        if (!service.startsWith("org.mpris.MediaPlayer2.")) continue;
++bool MediaController::playerHasLocalAudio(const QString &service, const QList<PulseAudio::StreamOwner> &owners)
++{
++    if (owners.isEmpty()) {
++        return false;
++    }
+ 
+-        QDBusInterface iface(service, "/org/mpris/MediaPlayer2",
+-                           "org.mpris.MediaPlayer2.Player", bus);
+-        if (!iface.isValid()) continue;
++    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
++    if (!bus) {
++        return false;
++    }
++    const QDBusReply<uint> pidReply = bus->servicePid(service);
++    if (!pidReply.isValid()) {
++        return false;
++    }
+ 
+-        QVariant status = iface.property("PlaybackStatus");
+-        if (status.isValid() && status.toString() == "Playing") {
+-            return true;
++    const qint64 playerPid = pidReply.value();
++    const ProcessIdentity player = processIdentity(playerPid);
++    for (const PulseAudio::StreamOwner &owner : owners) {
++        // A sandboxed client's application.process.id is only meaningful inside its sandbox
++        if (!owner.flatpakAppId.isEmpty()) {
++            if (owner.flatpakAppId == player.flatpakAppId) {
++                return true;
++            }
++            continue;
++        }
++
++        for (const qint64 pid : {owner.pid, owner.securePid}) {
++            if (pid <= 0) continue;
++            if (pid == playerPid) {
++                return true;
++            }
++            const ProcessIdentity stream = processIdentity(pid);
++            if (!stream.cgroup.isEmpty() && stream.cgroup == player.cgroup) {
++                return true;
++            }
+         }
+     }
+     return false;
+ }
+ 
+-bool MediaController::hasActiveAudio()
++bool MediaController::localMediaPlaying()
+ {
+-    refreshAudioDevice();
+-
+-    if (sinkName.isEmpty()) {
+-        std::cout << "[" << getTimestamp().toStdString() << "] [Media] No sink name, can't check for active audio" << std::endl;
++    const QStringList players = playingPlayers();
++    if (players.isEmpty()) {
+         return false;
+     }
+ 
+-    bool hasAudio = PulseAudio::hasActiveAudio(sinkName);
+-    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Checking for active audio on sink " << sinkName.toStdString()
+-              << " -> " << (hasAudio ? "YES" : "NO") << std::endl;
+-    return hasAudio;
++    const QList<PulseAudio::StreamOwner> owners = PulseAudio::activeStreamOwners();
++    for (const QString &service : players) {
++        if (playerHasLocalAudio(service, owners)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++int MediaController::pauseLocalMedia()
++{
++    const QStringList players = playingPlayers();
++    if (players.isEmpty()) {
++        return 0;
++    }
++
++    const QList<PulseAudio::StreamOwner> owners = PulseAudio::activeStreamOwners();
++    int pausedCount = 0;
++    for (const QString &service : players) {
++        // Pausing a player that is only mirroring another device would pause that device
++        if (!playerHasLocalAudio(service, owners)) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Media] Not pausing " << service.toStdString()
++                      << ": it isn't playing through this machine" << std::endl;
++            continue;
++        }
++
++        QDBusInterface iface(service, "/org/mpris/MediaPlayer2",
++                           "org.mpris.MediaPlayer2.Player", QDBusConnection::sessionBus());
++        if (!iface.isValid()) continue;
++
++        QDBusReply<void> reply = iface.call("Pause");
++        if (reply.isValid()) {
++            pausedCount++;
++            std::cout << "[" << getTimestamp().toStdString() << "] [Media] Paused: " << service.toStdString() << std::endl;
++        }
++    }
++    return pausedCount;
+ }
+ 
+-void MediaController::onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &)
++void MediaController::onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &,
++                                          const QDBusMessage &message)
+ {
+     // Only handle MPRIS Player interface changes
+     if (interface != "org.mpris.MediaPlayer2.Player") {
+@@ -184,12 +295,17 @@ void MediaController::onPropertiesChanged(const QString &interface, const QVaria
+ 
+     // Check if PlaybackStatus changed
+     if (changed.contains("PlaybackStatus")) {
++        const QString service = mprisNameFor(message.service());
++        if (service == PLAYERCTLD) {
++            return;
++        }
++
+         QString status = changed.value("PlaybackStatus").toString();
+-        std::cout << "[" << getTimestamp().toStdString() << "] [Media] Playback status changed to: " << status.toStdString() << std::endl;
++        std::cout << "[" << getTimestamp().toStdString() << "] [Media] Playback status of " << service.toStdString()
++                  << " changed to: " << status.toStdString() << std::endl;
+ 
+         if (status == "Playing") {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Media] Detected playback started!" << std::endl;
+-            emit playbackStarted();
++            emit playbackStarted(service);
+         }
+     }
+ }
+diff --git a/media/mediacontroller.h b/media/mediacontroller.h
+index 2a66164..38e24cd 100644
+--- a/media/mediacontroller.h
++++ b/media/mediacontroller.h
+@@ -5,6 +5,7 @@
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
+ #include <QDBusInterface>
++#include <QDBusMessage>
+ #include <QDBusReply>
+ #include <QThread>
+ #include <QStringList>
+@@ -36,22 +37,29 @@ public:
+     // Try to reclaim audio by suspending/resuming the sink
+     void reclaimAudioStream();
+ 
+-    // Pause all playing media
+-    void pauseAllMedia();
++    // Players such as Spotify report playback on a Spotify Connect device as their own, so
++    // only count a player as playing here if this machine has an uncorked stream from it.
++    bool playerHasLocalAudio(const QString &service);
+ 
+-    // Check if any media is currently playing
+-    bool isMediaPlaying();
++    // Whether any MPRIS player is playing through this machine
++    bool localMediaPlaying();
+ 
+-    // Check if there's any active audio (including non-MPRIS apps like Discord)
+-    bool hasActiveAudio();
++    // Pause the players that are playing through this machine; returns how many were paused
++    int pauseLocalMedia();
+ 
+ signals:
+-    void playbackStarted();
++    // service is the player's MPRIS bus name
++    void playbackStarted(const QString &service);
+ 
+ private slots:
+-    void onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
++    void onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated,
++                             const QDBusMessage &message);
+ 
+ private:
++    QStringList playingPlayers();
++    QString mprisNameFor(const QString &uniqueName);
++    bool playerHasLocalAudio(const QString &service, const QList<PulseAudio::StreamOwner> &owners);
++
+     QString deviceMac;
+     QString cardName;
+     QString sinkName;
+diff --git a/media/pulseaudio.h b/media/pulseaudio.h
+index 88631ad..9611afe 100644
+--- a/media/pulseaudio.h
++++ b/media/pulseaudio.h
+@@ -4,6 +4,7 @@
+ #include <QString>
+ #include <QProcess>
+ #include <QRegularExpression>
++#include <QHash>
+ #include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+@@ -60,6 +61,42 @@ public:
+         return QString();
+     }
+ 
++    struct StreamOwner {
++        qint64 pid = 0;        // application.process.id; namespaced inside a Flatpak sandbox
++        qint64 securePid = 0;  // pipewire.sec.pid, from the socket's peer credentials
++        QString flatpakAppId;  // pipewire.access.portal.app_id
++    };
++
++    // Clients with a playback stream that is producing audio (i.e. not corked)
++    static QList<StreamOwner> activeStreamOwners() {
++        QHash<QString, QJsonObject> clients;
++        for (const QJsonValue &value : listJson("clients")) {
++            const QJsonObject client = value.toObject();
++            clients.insert(client.value("index").toVariant().toString(), client.value("properties").toObject());
++        }
++
++        QList<StreamOwner> owners;
++        for (const QJsonValue &value : listJson("sink-inputs")) {
++            const QJsonObject input = value.toObject();
++            if (input.value("corked").toBool(true)) {
++                continue;
++            }
++
++            QJsonObject properties = clients.value(input.value("client").toVariant().toString());
++            const QJsonObject streamProperties = input.value("properties").toObject();
++            for (auto it = streamProperties.begin(); it != streamProperties.end(); ++it) {
++                properties.insert(it.key(), it.value());
++            }
++
++            StreamOwner owner;
++            owner.pid = properties.value("application.process.id").toString().toLongLong();
++            owner.securePid = properties.value("pipewire.sec.pid").toString().toLongLong();
++            owner.flatpakAppId = properties.value("pipewire.access.portal.app_id").toString();
++            owners << owner;
++        }
++        return owners;
++    }
++
+     static bool setProfile(const QString &cardName, const QString &profileName) {
+         QProcess process;
+         process.start("pactl", QStringList() << "set-card-profile" << cardName << profileName);
