@@ -14,6 +14,12 @@ let
     meta = old.meta // { broken = false; };
   });
 
+  # Patch only typec_ucsi so the kernel still comes from the binary cache.
+  # The fix is upstream from Linux 7.4 (torvalds/linux@2542613).
+  ucsiModule = linuxPackages.callPackage ../package/linux/typec-ucsi.nix {
+    patches = [ ../package/linux/ucsi-init-retry-7.3.patch ];
+  };
+
   resetCharging = pkgs.writeShellScriptBin "thinkpad-l14-reset-charging" ''
     set -euo pipefail
     ${pkgs.kmod}/bin/modprobe -r ucsi_acpi
@@ -44,13 +50,8 @@ in
   boot = {
     kernelPackages = linuxPackages;
     zfs.modulePackage = zfsModule;
+    extraModulePackages = [ ucsiModule ];
 
-    kernelPatches = [
-      {
-        name = "ucsi-init-retry";
-        patch = ../package/linux/ucsi-init-retry-7.3.patch;
-      }
-    ];
     # Wait for the GPU to read DPRX instead of tearing down the DP tunnel.
     kernelParams = [ "thunderbolt.dprx_timeout=-1" ];
   };

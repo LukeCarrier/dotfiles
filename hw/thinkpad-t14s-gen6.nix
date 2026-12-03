@@ -14,6 +14,12 @@ let
     meta = old.meta // { broken = false; };
   });
 
+  # Patch only typec_ucsi so the kernel still comes from the binary cache.
+  # The fix is upstream from Linux 7.4 (torvalds/linux@2542613).
+  ucsiModule = linuxPackages.callPackage ../package/linux/typec-ucsi.nix {
+    patches = [ ../package/linux/ucsi-init-retry-7.3.patch ];
+  };
+
   # Deauthorise the Goodix 27c6:6594 fingerprint reader while the lid is shut.
   # greetd substacks login, which runs pam_fprintd ahead of pam_unix, and the
   # module blocks for up to 30s waiting for a finger that cannot reach the
@@ -56,13 +62,7 @@ in
   boot = {
     kernelPackages = linuxPackages;
     zfs.modulePackage = zfsModule;
-
-    kernelPatches = [
-      {
-        name = "ucsi-init-retry";
-        patch = ../package/linux/ucsi-init-retry-7.3.patch;
-      }
-    ];
+    extraModulePackages = [ ucsiModule ];
 
     # KIOXIA Exceria Basic (1e0f:003b, fw A1RA0104) has repeatedly failed with
     # `nvme0n1: I/O Cmd ... I/O Error` + uncorrectable CmpltTO AER storms when
