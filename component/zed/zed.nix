@@ -49,7 +49,6 @@ in
         cline.type = "registry";
         codex-acp.type = "registry";
         crow-cli.type = "registry";
-        cursor.type = "registry";
         deepagents.type = "registry";
         gemini.type = "registry";
         github-copilot-cli.type = "registry";

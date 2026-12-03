@@ -3,8 +3,7 @@
   "plugins": [
     "@cortexkit/opencode-antigravity-auth@3.0.11",
     "opencode-kiro@0.5.2",
-    "opencode-claude-auth@3.0.0",
-    "cursor-opencode-provider@0.8.5"
+    "opencode-claude-auth@3.0.0"
   ],
   "experimental": {
     "todo": true

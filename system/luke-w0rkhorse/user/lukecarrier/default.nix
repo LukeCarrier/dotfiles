@@ -92,9 +92,6 @@ in
           "1password-cli"
           "onepassword-password-manager"
 
-          "cursor"
-          "cursor-cli"
-
           "claude-code"
           "obsbot-sdk"
           "terraform"

@@ -124,8 +124,6 @@ in
       (with pkgs; [
         claude-code
         codex
-        code-cursor
-        cursor-cli
       ])
     else
       [ ]
