@@ -519,7 +519,7 @@ in
             # Navigate between windows and columns, Vi style
             # Window commands navigate tabs, no need for separate bindings
             "${mainMod}+Tab" = {
-              action = focus-window-previous;
+              action.focus-window-previous = [ ];
               hotkey-overlay.title = "Focus the previously focused window";
             };
             "${mainMod}+H" = {
