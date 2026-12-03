@@ -30,7 +30,7 @@
     ../../component/gnome-headless/nixos.nix
     ../../employer/throwparty/nixos.nix
     ../../component/niri/nixos.nix
-    ../../component/airpods-handoff/nixos.nix
+    ../../component/airpods/nixos.nix
     ../../component/gnome-network-displays/gnome-network-displays.nix
   ];
 
