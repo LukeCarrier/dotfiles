@@ -155,6 +155,45 @@ in
       "dev.zed.Zed".policy = "per-window";
       "ai.opencode.desktop".policy = "per-window";
     };
+
+    presets.project = {
+      workspace = "{repo}";
+
+      windows = [
+        # jjui in the repo. Disable ghostty's single-instance handoff so each
+        # launch owns the window it opens.
+        {
+          command = [
+            "ghostty"
+            "--gtk-single-instance=false"
+            "--working-directory=${config.home.homeDirectory}/Code/{repo}"
+            "-e"
+            "jjui"
+          ];
+          app_id = "com.mitchellh.ghostty";
+          cwd = "${config.home.homeDirectory}/Code/{repo}";
+        }
+        # Zed in the repo.
+        {
+          command = [
+            "zeditor"
+            "${config.home.homeDirectory}/Code/{repo}"
+          ];
+          app_id = "dev.zed.Zed";
+          cwd = "${config.home.homeDirectory}/Code/{repo}";
+        }
+        # Second project shell.
+        {
+          command = [
+            "ghostty"
+            "--gtk-single-instance=false"
+            "--working-directory=${config.home.homeDirectory}/Code/{repo}"
+          ];
+          app_id = "com.mitchellh.ghostty";
+          cwd = "${config.home.homeDirectory}/Code/{repo}";
+        }
+      ];
+    };
   };
 
   programs.home-manager.enable = true;
