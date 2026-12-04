@@ -31,6 +31,7 @@ in
     ../../../../component/swaylock/swaylock.nix
     ../../../../component/mako/mako.nix
     ../../../../component/niri/niri.nix
+    ../../../../component/niri/nirivana.nix
     ../../../../component/bash/bash.nix
     ../../../../component/fish/fish.nix
     ../../../../component/fish/default.nix
