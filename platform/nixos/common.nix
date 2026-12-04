@@ -73,10 +73,16 @@
       ];
     };
 
-    settings.experimental-features = [
-      "nix-command"
-      "flakes"
-    ];
+    settings = {
+      experimental-features = [
+        "nix-command"
+        "flakes"
+      ];
+      trusted-users = [
+        "root"
+        "@wheel"
+      ];
+    };
 
     extraOptions = ''
       !include ${config.sops.templates.nix-access-tokens.path}
