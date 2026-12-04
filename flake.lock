@@ -985,11 +985,11 @@
       },
       "locked": {
         "dir": "nix",
-        "lastModified": 1794964104,
-        "narHash": "sha256-S7ATAp0qRH61PkfyPunj7hFmqGI0Y6Bg/Et/AwqaGv0=",
+        "lastModified": 1796343426,
+        "narHash": "sha256-9XOtyzYm/Pu2fyRM2a0vRR2T2jfY5p3LLCOZ1BRuphw=",
         "ref": "refs/heads/main",
-        "rev": "21bea96f18fa84f71f43ec66aa308d26fbbd2d6d",
-        "revCount": 46,
+        "rev": "100be4cfe299fd800c577a021aacd25dc50a5d8d",
+        "revCount": 47,
         "type": "git",
         "url": "ssh://git@github.com/throwparty/nirivana"
       },
