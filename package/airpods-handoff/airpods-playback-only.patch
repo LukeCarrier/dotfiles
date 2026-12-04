@@ -1,5 +1,5 @@
 diff --git a/main.cpp b/main.cpp
-index 781f204..4b5dd4a 100644
+index 1c488c7..01a6632 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -9,6 +9,7 @@
@@ -21,7 +21,7 @@ index 781f204..4b5dd4a 100644
          // Setup keepalive timer to detect dead connections
          keepaliveTimer = new QTimer(this);
          connect(keepaliveTimer, &QTimer::timeout, this, &AirPodsHandoff::checkNotificationHealth);
-@@ -104,72 +109,71 @@ private slots:
+@@ -104,72 +109,76 @@ private slots:
                  std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Audio source: " << newSource.deviceMac.toHex().toStdString()
                           << " (" << typeStr.toStdString() << ")" << std::endl;
  
@@ -33,14 +33,14 @@ index 781f204..4b5dd4a 100644
                                            newSource.deviceMac != localMac;
  
 -                // Handle NONE: if another device took audio from us and then released it, reclaim
-+                // Handle NONE: only take the AirPods back if something is still playing here
++                // Handle NONE: only take the AirPods back if something is still playing to them
                  if (newSource.type == Packets::AudioSource::NONE) {
                      if (shouldReclaimOnNone) {
 -                        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device released audio - reclaiming" << std::endl;
 -                        startHandoff();
 -                        shouldReclaimOnNone = false;  // Reset flag
 +                        shouldReclaimOnNone = false;
-+                        if (media->localMediaPlaying()) {
++                        if (media->mediaPlayingToAirPods()) {
 +                            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device released audio and Linux is still playing - reclaiming" << std::endl;
 +                            startHandoff();
 +                        }
@@ -104,9 +104,10 @@ index 781f204..4b5dd4a 100644
 +    void checkPlaybackCandidates() {
 +        const qint64 now = QDateTime::currentMSecsSinceEpoch();
 +        for (auto it = playbackCandidates.begin(); it != playbackCandidates.end();) {
-+            if (media->playerHasLocalAudio(it.key())) {
++            const MediaController::Route route = media->playerRoute(it.key());
++            if (route == MediaController::Route::AirPods) {
 +                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] " << it.key().toStdString()
-+                          << " is playing through this machine - taking the AirPods" << std::endl;
++                          << " is playing to the AirPods - taking them" << std::endl;
 +                playbackCandidates.clear();
 +                playbackCheckTimer->stop();
 +                startHandoff();
@@ -115,7 +116,11 @@ index 781f204..4b5dd4a 100644
  
 -            if (currentSource.type != Packets::AudioSource::NONE) {
 -                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device has audio - reclaiming" << std::endl;
-+            if (now >= it.value()) {
++            if (route == MediaController::Route::Elsewhere) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] " << it.key().toStdString()
++                          << " is playing to another output - leaving the AirPods alone" << std::endl;
++                it = playbackCandidates.erase(it);
++            } else if (now >= it.value()) {
 +                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] " << it.key().toStdString()
 +                          << " reports Playing but has no audio stream here (playing on another device?) - ignoring" << std::endl;
 +                it = playbackCandidates.erase(it);
@@ -135,7 +140,7 @@ index 781f204..4b5dd4a 100644
      }
  
      void onDisconnected() {
-@@ -178,7 +182,6 @@ private slots:
+@@ -178,7 +187,6 @@ private slots:
          // Clear state since we can't get updates anymore
          aacpReady = false;
          currentSource = Packets::AudioSource::Info();
@@ -143,13 +148,13 @@ index 781f204..4b5dd4a 100644
          shouldReclaimOnNone = false;
          lastNotificationTime = 0;  // Reset notification tracking
  
-@@ -305,6 +308,31 @@ private slots:
+@@ -305,6 +313,31 @@ private slots:
      }
  
  private:
 +    // Another device started playing or took a call.
 +    void onRemoteTookAudio() {
-+        if (remoteTakeoverCheckPending || !media->localMediaPlaying()) {
++        if (remoteTakeoverCheckPending || !media->mediaPlayingToAirPods()) {
 +            return;
 +        }
 +
@@ -165,7 +170,7 @@ index 781f204..4b5dd4a 100644
 +                return;
 +            }
 +
-+            if (media->pauseLocalMedia() > 0) {
++            if (media->pauseAirPodsMedia() > 0) {
 +                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device took audio - paused Linux playback" << std::endl;
 +                shouldReclaimOnNone = true;
 +            }
@@ -175,7 +180,7 @@ index 781f204..4b5dd4a 100644
      // A claim moves the AirPods away from the other device, so only send it once
      // this machine has an A2DP sink for them to play from.
      void startHandoff() {
-@@ -455,9 +483,11 @@ private:
+@@ -474,9 +507,11 @@ private:
      QBluetoothSocket *socket = nullptr;
      MediaController *media = nullptr;
      Packets::AudioSource::Info currentSource;
@@ -190,13 +195,14 @@ index 781f204..4b5dd4a 100644
      bool a2dpProfileRequested = false;
      qint64 handoffStartedAt = 0;
 diff --git a/media/mediacontroller.cpp b/media/mediacontroller.cpp
-index c277127..423c8f7 100644
+index c277127..03d63b0 100644
 --- a/media/mediacontroller.cpp
 +++ b/media/mediacontroller.cpp
-@@ -1,5 +1,45 @@
+@@ -1,5 +1,91 @@
  #include "mediacontroller.h"
  
 +#include <QFile>
++#include <QStandardPaths>
 +
 +namespace {
 +    const QString MPRIS_PREFIX = QStringLiteral("org.mpris.MediaPlayer2.");
@@ -234,12 +240,57 @@ index c277127..423c8f7 100644
 +        }
 +        return identity;
 +    }
++
++    bool streamFromPlayer(const PulseAudio::Stream &stream, qint64 playerPid, const ProcessIdentity &player) {
++        // A sandboxed client's application.process.id is only meaningful inside its sandbox
++        if (!stream.flatpakAppId.isEmpty()) {
++            return stream.flatpakAppId == player.flatpakAppId;
++        }
++
++        for (const qint64 pid : {stream.pid, stream.securePid}) {
++            if (pid <= 0) continue;
++            if (pid == playerPid) {
++                return true;
++            }
++            const ProcessIdentity owner = processIdentity(pid);
++            if (!owner.cgroup.isEmpty() && owner.cgroup == player.cgroup) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // The sinks the user has picked as default, most recent first, as WirePlumber stores them.
++    // WirePlumber makes the first of these that exists the default sink.
++    QStringList preferredSinks() {
++        QFile file(QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) +
++                   QStringLiteral("/wireplumber/default-nodes"));
++        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++            return {};
++        }
++
++        QHash<QString, QString> values;
++        for (const QByteArray &line : file.readAll().split('\n')) {
++            const qsizetype separator = line.indexOf('=');
++            if (separator > 0) {
++                values.insert(QString::fromUtf8(line.left(separator)), QString::fromUtf8(line.mid(separator + 1)));
++            }
++        }
++
++        const QString key = QStringLiteral("default.configured.audio.sink");
++        QStringList sinks;
++        for (QString name = values.value(key); !name.isEmpty();
++             name = values.value(key + QStringLiteral(".%1").arg(sinks.size() - 1))) {
++            sinks << name;
++        }
++        return sinks;
++    }
 +}
 +
  MediaController::MediaController(const QString &deviceMac, QObject *parent)
      : QObject(parent), deviceMac(deviceMac)
  {
-@@ -12,7 +52,7 @@ MediaController::MediaController(const QString &deviceMac, QObject *parent)
+@@ -12,7 +98,7 @@ MediaController::MediaController(const QString &deviceMac, QObject *parent)
          "org.freedesktop.DBus.Properties",
          "PropertiesChanged",
          this,
@@ -248,7 +299,7 @@ index c277127..423c8f7 100644
  }
  
  void MediaController::refreshAudioDevice()
-@@ -115,67 +155,138 @@ void MediaController::cycleProfiles()
+@@ -115,67 +201,153 @@ void MediaController::cycleProfiles()
      std::cout << "[" << getTimestamp().toStdString() << "] [Media] Profiles cycled - handoff complete" << std::endl;
  }
  
@@ -292,80 +343,95 @@ index c277127..423c8f7 100644
 +    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
 +    if (!bus) {
 +        return uniqueName;
-+    }
+     }
 +
 +    const QStringList services = bus->registeredServiceNames().value();
 +    for (const QString &service : services) {
 +        if (service.startsWith(MPRIS_PREFIX) && bus->serviceOwner(service).value() == uniqueName) {
 +            return service;
 +        }
-     }
++    }
 +    return uniqueName;
  }
  
 -bool MediaController::isMediaPlaying()
-+bool MediaController::playerHasLocalAudio(const QString &service)
++MediaController::Route MediaController::playerRoute(const QString &service)
  {
 -    QDBusConnection bus = QDBusConnection::sessionBus();
 -    QStringList services = bus.interface()->registeredServiceNames().value();
-+    return playerHasLocalAudio(service, PulseAudio::activeStreamOwners());
++    return playerRoute(service, audioState());
 +}
  
 -    for (const QString &service : services) {
 -        if (!service.startsWith("org.mpris.MediaPlayer2.")) continue;
-+bool MediaController::playerHasLocalAudio(const QString &service, const QList<PulseAudio::StreamOwner> &owners)
++MediaController::AudioState MediaController::audioState()
 +{
-+    if (owners.isEmpty()) {
-+        return false;
-+    }
++    refreshAudioDevice();
  
 -        QDBusInterface iface(service, "/org/mpris/MediaPlayer2",
 -                           "org.mpris.MediaPlayer2.Player", bus);
 -        if (!iface.isValid()) continue;
-+    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
-+    if (!bus) {
-+        return false;
-+    }
-+    const QDBusReply<uint> pidReply = bus->servicePid(service);
-+    if (!pidReply.isValid()) {
-+        return false;
-+    }
++    AudioState state;
++    state.streams = PulseAudio::activeStreams();
++    state.defaultSink = PulseAudio::defaultSink();
  
 -        QVariant status = iface.property("PlaybackStatus");
 -        if (status.isValid() && status.toString() == "Playing") {
 -            return true;
-+    const qint64 playerPid = pidReply.value();
-+    const ProcessIdentity player = processIdentity(playerPid);
-+    for (const PulseAudio::StreamOwner &owner : owners) {
-+        // A sandboxed client's application.process.id is only meaningful inside its sandbox
-+        if (!owner.flatpakAppId.isEmpty()) {
-+            if (owner.flatpakAppId == player.flatpakAppId) {
-+                return true;
-+            }
-+            continue;
-+        }
-+
-+        for (const qint64 pid : {owner.pid, owner.securePid}) {
-+            if (pid <= 0) continue;
-+            if (pid == playerPid) {
-+                return true;
-+            }
-+            const ProcessIdentity stream = processIdentity(pid);
-+            if (!stream.cgroup.isEmpty() && stream.cgroup == player.cgroup) {
-+                return true;
-+            }
++    const QString airpodsPrefix = QStringLiteral("bluez_output.%1.").arg(deviceMac);
++    const QStringList preferred = preferredSinks();
++    qsizetype airpodsRank = -1;
++    for (qsizetype i = 0; i < preferred.size() && airpodsRank < 0; ++i) {
++        if (preferred[i].startsWith(airpodsPrefix)) {
++            airpodsRank = i;
          }
      }
-     return false;
+-    return false;
++    const qsizetype defaultRank = preferred.indexOf(state.defaultSink);
++    state.airpodsPreferred = airpodsRank >= 0 && (defaultRank < 0 || airpodsRank < defaultRank);
++    return state;
  }
  
 -bool MediaController::hasActiveAudio()
-+bool MediaController::localMediaPlaying()
++MediaController::Route MediaController::playerRoute(const QString &service, const AudioState &state)
  {
 -    refreshAudioDevice();
--
++    if (state.streams.isEmpty()) {
++        return Route::None;
++    }
+ 
 -    if (sinkName.isEmpty()) {
 -        std::cout << "[" << getTimestamp().toStdString() << "] [Media] No sink name, can't check for active audio" << std::endl;
++    QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
++    if (!bus) {
++        return Route::None;
++    }
++    const QDBusReply<uint> pidReply = bus->servicePid(service);
++    if (!pidReply.isValid()) {
++        return Route::None;
++    }
++
++    const qint64 playerPid = pidReply.value();
++    const ProcessIdentity player = processIdentity(playerPid);
++    Route route = Route::None;
++    for (const PulseAudio::Stream &stream : state.streams) {
++        if (!streamFromPlayer(stream, playerPid, player)) {
++            continue;
++        }
++
++        const bool toAirPods = hasSink()
++            ? stream.sink == sinkName
++            : stream.sink == state.defaultSink && state.airpodsPreferred;
++        if (toAirPods) {
++            return Route::AirPods;
++        }
++        route = Route::Elsewhere;
++    }
++    return route;
++}
++
++bool MediaController::mediaPlayingToAirPods()
++{
 +    const QStringList players = playingPlayers();
 +    if (players.isEmpty()) {
          return false;
@@ -375,29 +441,30 @@ index c277127..423c8f7 100644
 -    std::cout << "[" << getTimestamp().toStdString() << "] [Media] Checking for active audio on sink " << sinkName.toStdString()
 -              << " -> " << (hasAudio ? "YES" : "NO") << std::endl;
 -    return hasAudio;
-+    const QList<PulseAudio::StreamOwner> owners = PulseAudio::activeStreamOwners();
++    const AudioState state = audioState();
 +    for (const QString &service : players) {
-+        if (playerHasLocalAudio(service, owners)) {
++        if (playerRoute(service, state) == Route::AirPods) {
 +            return true;
 +        }
 +    }
 +    return false;
-+}
-+
-+int MediaController::pauseLocalMedia()
+ }
+ 
+-void MediaController::onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &)
++int MediaController::pauseAirPodsMedia()
 +{
 +    const QStringList players = playingPlayers();
 +    if (players.isEmpty()) {
 +        return 0;
 +    }
 +
-+    const QList<PulseAudio::StreamOwner> owners = PulseAudio::activeStreamOwners();
++    const AudioState state = audioState();
 +    int pausedCount = 0;
 +    for (const QString &service : players) {
 +        // Pausing a player that is only mirroring another device would pause that device
-+        if (!playerHasLocalAudio(service, owners)) {
++        if (playerRoute(service, state) != Route::AirPods) {
 +            std::cout << "[" << getTimestamp().toStdString() << "] [Media] Not pausing " << service.toStdString()
-+                      << ": it isn't playing through this machine" << std::endl;
++                      << ": it isn't playing to the AirPods" << std::endl;
 +            continue;
 +        }
 +
@@ -412,15 +479,14 @@ index c277127..423c8f7 100644
 +        }
 +    }
 +    return pausedCount;
- }
- 
--void MediaController::onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &)
++}
++
 +void MediaController::onPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &,
 +                                          const QDBusMessage &message)
  {
      // Only handle MPRIS Player interface changes
      if (interface != "org.mpris.MediaPlayer2.Player") {
-@@ -184,12 +295,17 @@ void MediaController::onPropertiesChanged(const QString &interface, const QVaria
+@@ -184,12 +356,17 @@ void MediaController::onPropertiesChanged(const QString &interface, const QVaria
  
      // Check if PlaybackStatus changed
      if (changed.contains("PlaybackStatus")) {
@@ -442,7 +508,7 @@ index c277127..423c8f7 100644
      }
  }
 diff --git a/media/mediacontroller.h b/media/mediacontroller.h
-index 2a66164..38e24cd 100644
+index 2a66164..534964c 100644
 --- a/media/mediacontroller.h
 +++ b/media/mediacontroller.h
 @@ -5,6 +5,7 @@
@@ -453,25 +519,31 @@ index 2a66164..38e24cd 100644
  #include <QDBusReply>
  #include <QThread>
  #include <QStringList>
-@@ -36,22 +37,29 @@ public:
+@@ -36,22 +37,42 @@ public:
      // Try to reclaim audio by suspending/resuming the sink
      void reclaimAudioStream();
  
 -    // Pause all playing media
 -    void pauseAllMedia();
-+    // Players such as Spotify report playback on a Spotify Connect device as their own, so
-+    // only count a player as playing here if this machine has an uncorked stream from it.
-+    bool playerHasLocalAudio(const QString &service);
++    enum class Route {
++        None,       // No audio stream here, e.g. Spotify reporting playback on a Spotify Connect device
++        Elsewhere,  // Playing to another output, such as a speaker
++        AirPods,
++    };
  
 -    // Check if any media is currently playing
 -    bool isMediaPlaying();
-+    // Whether any MPRIS player is playing through this machine
-+    bool localMediaPlaying();
++    // Where a player's audio is going. Without an AirPods sink, playback to the default sink
++    // counts as AirPods when WirePlumber would pick the AirPods over it once they connected.
++    Route playerRoute(const QString &service);
  
 -    // Check if there's any active audio (including non-MPRIS apps like Discord)
 -    bool hasActiveAudio();
-+    // Pause the players that are playing through this machine; returns how many were paused
-+    int pauseLocalMedia();
++    // Whether any MPRIS player is playing to the AirPods
++    bool mediaPlayingToAirPods();
++
++    // Pause the players that are playing to the AirPods; returns how many were paused
++    int pauseAirPodsMedia();
  
  signals:
 -    void playbackStarted();
@@ -484,15 +556,22 @@ index 2a66164..38e24cd 100644
 +                             const QDBusMessage &message);
  
  private:
++    struct AudioState {
++        QList<PulseAudio::Stream> streams;
++        QString defaultSink;
++        bool airpodsPreferred = false;  // WirePlumber ranks the AirPods above the default sink
++    };
++
++    AudioState audioState();
++    Route playerRoute(const QString &service, const AudioState &state);
 +    QStringList playingPlayers();
 +    QString mprisNameFor(const QString &uniqueName);
-+    bool playerHasLocalAudio(const QString &service, const QList<PulseAudio::StreamOwner> &owners);
 +
      QString deviceMac;
      QString cardName;
      QString sinkName;
 diff --git a/media/pulseaudio.h b/media/pulseaudio.h
-index 88631ad..9611afe 100644
+index 88631ad..d87ee27 100644
 --- a/media/pulseaudio.h
 +++ b/media/pulseaudio.h
 @@ -4,6 +4,7 @@
@@ -503,25 +582,32 @@ index 88631ad..9611afe 100644
  #include <QJsonArray>
  #include <QJsonDocument>
  #include <QJsonObject>
-@@ -60,6 +61,42 @@ public:
+@@ -60,6 +61,54 @@ public:
          return QString();
      }
  
-+    struct StreamOwner {
++    struct Stream {
 +        qint64 pid = 0;        // application.process.id; namespaced inside a Flatpak sandbox
 +        qint64 securePid = 0;  // pipewire.sec.pid, from the socket's peer credentials
 +        QString flatpakAppId;  // pipewire.access.portal.app_id
++        QString sink;          // Name of the sink it plays to
 +    };
 +
-+    // Clients with a playback stream that is producing audio (i.e. not corked)
-+    static QList<StreamOwner> activeStreamOwners() {
++    // Playback streams that are producing audio (i.e. not corked)
++    static QList<Stream> activeStreams() {
 +        QHash<QString, QJsonObject> clients;
 +        for (const QJsonValue &value : listJson("clients")) {
 +            const QJsonObject client = value.toObject();
 +            clients.insert(client.value("index").toVariant().toString(), client.value("properties").toObject());
 +        }
 +
-+        QList<StreamOwner> owners;
++        QHash<QString, QString> sinks;
++        for (const QJsonValue &value : listJson("sinks")) {
++            const QJsonObject sink = value.toObject();
++            sinks.insert(sink.value("index").toVariant().toString(), sink.value("name").toString());
++        }
++
++        QList<Stream> streams;
 +        for (const QJsonValue &value : listJson("sink-inputs")) {
 +            const QJsonObject input = value.toObject();
 +            if (input.value("corked").toBool(true)) {
@@ -534,15 +620,39 @@ index 88631ad..9611afe 100644
 +                properties.insert(it.key(), it.value());
 +            }
 +
-+            StreamOwner owner;
-+            owner.pid = properties.value("application.process.id").toString().toLongLong();
-+            owner.securePid = properties.value("pipewire.sec.pid").toString().toLongLong();
-+            owner.flatpakAppId = properties.value("pipewire.access.portal.app_id").toString();
-+            owners << owner;
++            Stream stream;
++            stream.pid = properties.value("application.process.id").toString().toLongLong();
++            stream.securePid = properties.value("pipewire.sec.pid").toString().toLongLong();
++            stream.flatpakAppId = properties.value("pipewire.access.portal.app_id").toString();
++            stream.sink = sinks.value(input.value("sink").toVariant().toString());
++            streams << stream;
 +        }
-+        return owners;
++        return streams;
++    }
++
++    static QString defaultSink() {
++        return pactlJson(QStringList() << "info").object().value("default_sink_name").toString();
 +    }
 +
      static bool setProfile(const QString &cardName, const QString &profileName) {
          QProcess process;
          process.start("pactl", QStringList() << "set-card-profile" << cardName << profileName);
+@@ -184,11 +233,15 @@ public:
+     }
+ 
+ private:
+-    static QJsonArray listJson(const QString &type) {
++    static QJsonDocument pactlJson(const QStringList &arguments) {
+         QProcess process;
+-        process.start("pactl", QStringList() << "--format=json" << "list" << type);
++        process.start("pactl", QStringList() << "--format=json" << arguments);
+         process.waitForFinished();
+-        return QJsonDocument::fromJson(process.readAllStandardOutput()).array();
++        return QJsonDocument::fromJson(process.readAllStandardOutput());
++    }
++
++    static QJsonArray listJson(const QString &type) {
++        return pactlJson(QStringList() << "list" << type).array();
+     }
+ };
+ 

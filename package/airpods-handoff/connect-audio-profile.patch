@@ -1,9 +1,9 @@
 diff --git a/bluez.h b/bluez.h
 new file mode 100644
-index 0000000..972b85b
+index 0000000..88967c8
 --- /dev/null
 +++ b/bluez.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,76 @@
 +#ifndef BLUEZ_H
 +#define BLUEZ_H
 +
@@ -17,21 +17,22 @@ index 0000000..972b85b
 +namespace Bluez {
 +    static const QString SERVICE = QStringLiteral("org.bluez");
 +    static const QString DEVICE_INTERFACE = QStringLiteral("org.bluez.Device1");
++    static const QString TRANSPORT_INTERFACE = QStringLiteral("org.bluez.MediaTransport1");
 +
 +    // The AirPods' end of A2DP. Connecting it brings up the PipeWire sink.
 +    static const QString A2DP_SINK_UUID = QStringLiteral("0000110b-0000-1000-8000-00805f9b34fb");
 +
-+    // BlueZ object path of the device with the given address, or an empty string.
-+    inline QString findDevicePath(const QString &address) {
++    // Calls visit(path, interface, properties) for each interface of each object BlueZ manages
++    template <typename Visit>
++    inline void forEachObject(Visit visit) {
 +        const QDBusMessage call = QDBusMessage::createMethodCall(
 +            SERVICE, QStringLiteral("/"), QStringLiteral("org.freedesktop.DBus.ObjectManager"),
 +            QStringLiteral("GetManagedObjects"));
 +        const QDBusMessage reply = QDBusConnection::systemBus().call(call);
 +        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
-+            return QString();
++            return;
 +        }
 +
-+        QString found;
 +        const QDBusArgument objects = reply.arguments().constFirst().value<QDBusArgument>();
 +        objects.beginMap();
 +        while (!objects.atEnd()) {
@@ -45,22 +46,42 @@ index 0000000..972b85b
 +                objects.beginMapEntry();
 +                objects >> interface >> properties;
 +                objects.endMapEntry();
-+                if (interface == DEVICE_INTERFACE &&
-+                    properties.value(QStringLiteral("Address")).toString().compare(address, Qt::CaseInsensitive) == 0) {
-+                    found = path.path();
-+                }
++                visit(path.path(), interface, properties);
 +            }
 +            objects.endMap();
 +            objects.endMapEntry();
 +        }
 +        objects.endMap();
++    }
++
++    // BlueZ object path of the device with the given address, or an empty string.
++    inline QString findDevicePath(const QString &address) {
++        QString found;
++        forEachObject([&](const QString &path, const QString &interface, const QVariantMap &properties) {
++            if (interface == DEVICE_INTERFACE &&
++                properties.value(QStringLiteral("Address")).toString().compare(address, Qt::CaseInsensitive) == 0) {
++                found = path;
++            }
++        });
 +        return found;
++    }
++
++    // Whether audio is flowing to the device over one of its A2DP transports
++    inline bool isStreaming(const QString &devicePath) {
++        bool streaming = false;
++        forEachObject([&](const QString &path, const QString &interface, const QVariantMap &properties) {
++            if (interface == TRANSPORT_INTERFACE && path.startsWith(devicePath + QLatin1Char('/')) &&
++                properties.value(QStringLiteral("State")).toString() == QLatin1String("active")) {
++                streaming = true;
++            }
++        });
++        return streaming;
 +    }
 +}
 +
 +#endif // BLUEZ_H
 diff --git a/main.cpp b/main.cpp
-index 3f771ff..781f204 100644
+index 3f771ff..1c488c7 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -5,7 +5,12 @@
@@ -148,7 +169,7 @@ index 3f771ff..781f204 100644
          currentSource = Packets::AudioSource::Info();
          lastActiveSource = Packets::AudioSource::Info();
          shouldReclaimOnNone = false;
-@@ -308,6 +305,126 @@ private slots:
+@@ -308,6 +305,145 @@ private slots:
      }
  
  private:
@@ -246,17 +267,36 @@ index 3f771ff..781f204 100644
 +        handoffTimer->stop();
 +        handoffFinishedAt = now;
 +
-+        if (aacpReady && isSocketConnected()) {
-+            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Sending OWNS_CONNECTION (claim)" << std::endl;
++        // Only another device's audio stops ours starting. While the AirPods are idle PipeWire
++        // starts the stream by itself, and restarting it mid-start gets the start rejected.
++        const bool otherDeviceHasAudio = currentSource.isValid &&
++                                         currentSource.type != Packets::AudioSource::NONE &&
++                                         currentSource.deviceMac != localMac;
++        if (otherDeviceHasAudio && aacpReady && isSocketConnected()) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device has audio - sending OWNS_CONNECTION (claim)" << std::endl;
 +            if (socket->write(Packets::OwnsConnection::CLAIM) == -1) {
 +                std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to send OWNS_CONNECTION" << std::endl;
 +            } else {
 +                // The other device can report NONE in response to this claim.
 +                shouldReclaimOnNone = false;
 +            }
-+        } else {
-+            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Control channel not ready - restarting the stream without claiming" << std::endl;
++        } else if (!aacpReady) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Control channel not ready - can't claim the AirPods" << std::endl;
 +        }
++
++        // Leave time for the AirPods to switch over and for a start already under way to finish
++        QTimer::singleShot(2000, this, &AirPodsHandoff::ensureStreaming);
++    }
++
++    // A start the AirPods rejected while another device had them leaves the sink in error,
++    // and nothing retries it.
++    void ensureStreaming() {
++        if (Bluez::isStreaming(bluezDevicePath())) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods are playing from this machine" << std::endl;
++            return;
++        }
++
++        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Audio isn't flowing to the AirPods - restarting the stream" << std::endl;
 +        media->reclaimAudioStream();
 +    }
 +
@@ -275,7 +315,7 @@ index 3f771ff..781f204 100644
      void connectToAirPods() {
          std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connecting to AirPods..." << std::endl;
  
-@@ -316,6 +433,7 @@ private:
+@@ -316,6 +452,7 @@ private:
              socket->disconnect();
              socket->deleteLater();
          }
@@ -283,7 +323,7 @@ index 3f771ff..781f204 100644
  
          socket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol, this);
  
-@@ -332,12 +450,20 @@ private:
+@@ -332,12 +469,20 @@ private:
      }
  
      QString airpodsMac;
