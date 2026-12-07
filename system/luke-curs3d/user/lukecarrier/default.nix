@@ -18,6 +18,7 @@
     ../../../../component/readline/readline.nix
     ../../../../component/kanshi/kanshi.nix
     ../../../../component/gnome-headless/gnome-headless.nix
+    ../../../../component/blueman/home.nix
     ../../../../component/vicinae/vicinae.nix
     ../../../../component/waybar/waybar.nix
     ../../../../component/swayidle/swayidle.nix

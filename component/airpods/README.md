@@ -31,25 +31,29 @@ control and ear detection.
 - When another device takes the AirPods, only the players playing to them here
   are paused. The AirPods are taken back when that device stops only if
   something here is still playing to them.
-- The daemon keeps the AirPods' control channel connected. While they're
-  unreachable it retries after 2, 4, 8, 16 and 32 seconds and then every
-  minute, so they come back once they're out of the case and in range. While
-  another device is using them, the AirPods end this machine's session within
-  seconds. After that the daemon waits 5, 10, 20 and then 30 minutes between
-  attempts, until a session lasts a minute or something else connects them
-  here. The connection doesn't take audio from another device. It also
-  reconnects them if you disconnect them here; stop the service to keep them
-  off this machine.
+- The daemon only talks to the AirPods while they're connected to this machine.
+  It never pages them in the background: a page can make the AirPods drop the
+  device they're playing from, so an idle machine running the daemon could take
+  them. Only a handoff, when something here starts playing to them, connects
+  them. After they leave, they come back when you play to them here, connect
+  them yourself, or they reconnect on their own.
+- Every machine that runs the daemon needs this version. Earlier versions
+  connect to the AirPods when nothing on that machine is playing to them, most
+  of them every 30 seconds while the AirPods are away and 2 seconds after the
+  AirPods drop them.
 
-Follow it with `journalctl --user -u airpods-handoff -f`.
+Follow it with `journalctl --user -u airpods-handoff -f`. The log lists the
+devices the AirPods report as connected and the routing messages Apple devices
+send through them, which shows which device took them.
 
 ## blueman's auto-connect
 
 blueman-applet's AutoConnect plugin calls `Device1.Connect()` every 60 seconds
-on any listed device that isn't connected, connecting all of its profiles. The
-daemon already reconnects the AirPods, so they don't need to be listed. The
-list is set from the _Auto-connect_ toggle in blueman-manager's device menu and
-lives in dconf, so check it:
+on any listed device that isn't connected, connecting all of its profiles. For
+the AirPods that's a page every minute from a machine that isn't playing to
+them, so don't list them on any machine. The list is set from the
+_Auto-connect_ toggle in blueman-manager's device menu and lives in dconf, so
+check it:
 
 ```bash
 dconf read /org/blueman/plugins/autoconnect/services

@@ -25,6 +25,7 @@ in
     ../../../../component/readline/readline.nix
     ../../../../component/kanshi/kanshi.nix
     ../../../../component/gnome-headless/gnome-headless.nix
+    ../../../../component/blueman/home.nix
     ../../../../component/vicinae/vicinae.nix
     ../../../../component/noctalia/noctalia.nix
     ../../../../component/niri/niri.nix
