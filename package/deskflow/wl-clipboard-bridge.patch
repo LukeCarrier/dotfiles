@@ -1,0 +1,946 @@
+diff --git a/src/lib/platform/CMakeLists.txt b/src/lib/platform/CMakeLists.txt
+index afa870c9edcc..789efa00a96b 100644
+--- a/src/lib/platform/CMakeLists.txt
++++ b/src/lib/platform/CMakeLists.txt
+@@ -161,6 +161,8 @@ elseif(UNIX)
+       EiEventQueueBuffer.h
+       EiKeyState.cpp
+       EiKeyState.h
++      WlClipboardBridge.cpp
++      WlClipboardBridge.h
+     )
+     # The Portal sources also require EI.
+     if(LIBPORTAL_FOUND)
+diff --git a/src/lib/platform/EiComputer.cpp b/src/lib/platform/EiComputer.cpp
+index 5092cf3a6cf9..bf61d1c39013 100644
+--- a/src/lib/platform/EiComputer.cpp
++++ b/src/lib/platform/EiComputer.cpp
+@@ -20,6 +20,7 @@
+ #include "platform/EiKeyState.h"
+ #include "platform/PortalInputCapture.h"
+ #include "platform/PortalRemoteDesktop.h"
++#include "platform/WlClipboardBridge.h"
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -89,6 +90,14 @@ EiComputer::EiComputer(bool isPrimary, IEventQueue *events, bool usePortal)
+   if (Settings::value(Settings::Core::PreventSleep).toBool()) {
+     m_powerManager.disableSleep();
+   }
++
++  // nixpkgs libportal 0.9.1 has no Clipboard API, so use wl-clipboard.
++  if (WlClipboardBridge::isAvailable()) {
++    m_wlClipboard = std::make_unique<WlClipboardBridge>([this](const WlClipboardBridge::MimeData &data) {
++      handleWaylandClipboardChanged(data);
++    });
++    m_wlClipboard->start();
++  }
+ }
+ 
+ EiComputer::~EiComputer()
+@@ -96,6 +105,9 @@ EiComputer::~EiComputer()
+   m_events->adoptBuffer(nullptr);
+   m_events->removeHandler(EventTypes::System, m_events->getSystemTarget());
+ 
++  // Stop the watcher thread before the clipboards it writes to are deleted
++  m_wlClipboard.reset();
++
+   cancelIdleEmulationTimer();
+ 
+   cleanupEi();
+@@ -180,21 +192,46 @@ void *EiComputer::getEventTarget() const
+ 
+ bool EiComputer::getClipboard(ClipboardID id, IClipboard *clipboard) const
+ {
+-  // If using portal input capture, get clipboard from there
++  const auto sourceClipboard = localClipboard(id);
++  if (!sourceClipboard) {
++    return false;
++  }
++  return IClipboard::copy(clipboard, sourceClipboard);
++}
++
++EiClipboard *EiComputer::localClipboard(ClipboardID id) const
++{
++  // If using portal input capture, it owns the clipboard
+   if (m_portalInputCapture) {
+-    const auto sourceClipboard = m_portalInputCapture->getClipboard(id);
+-    if (!sourceClipboard) {
+-      return false;
+-    }
+-    return IClipboard::copy(clipboard, sourceClipboard);
++    return m_portalInputCapture->getClipboard(id);
+   }
++  return id == kClipboardClipboard ? m_clipboard : nullptr;
++}
+ 
+-  // Otherwise use our own clipboard
+-  if (!m_clipboard) {
+-    return false;
++void EiComputer::handleWaylandClipboardChanged(const WlClipboardBridge::MimeData &data)
++{
++  size_t total = 0;
++  for (const auto &[mime, bytes] : data) {
++    total += bytes.size();
++  }
++  if (total > m_maximumClipboardSize * 1024) {
++    LOG_WARN("wayland clipboard data too large to share: %zu bytes", total);
++    return;
+   }
+ 
+-  return IClipboard::copy(clipboard, m_clipboard);
++  auto clipboard = localClipboard(kClipboardClipboard);
++  if (!clipboard) {
++    return;
++  }
++
++  clipboard->open(0);
++  clipboard->empty();
++  const bool added = WlClipboardBridge::toClipboard(data, clipboard);
++  clipboard->close();
++
++  if (added) {
++    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
++  }
+ }
+ 
+ void EiComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
+@@ -488,26 +525,25 @@ bool EiComputer::setClipboard(ClipboardID id, const IClipboard *clipboard)
+     return false;
+   }
+ 
+-  // If using portal input capture, set clipboard there
+-  if (m_portalInputCapture) {
+-    IClipboard *targetClipboard = m_portalInputCapture->getClipboard(id);
+-    if (!targetClipboard) {
+-      return false;
+-    }
+-    return IClipboard::copy(targetClipboard, clipboard);
+-  }
+-
+-  // Otherwise use our own clipboard
+-  if (!m_clipboard) {
++  IClipboard *targetClipboard = localClipboard(id);
++  if (!targetClipboard) {
+     return false;
+   }
+ 
+-  bool ok = IClipboard::copy(m_clipboard, clipboard);
++  bool ok = IClipboard::copy(targetClipboard, clipboard);
+ 
+-  if (ok && m_portalRemoteDesktop && id == kClipboardClipboard) {
++  if (ok && !m_portalInputCapture && m_portalRemoteDesktop && id == kClipboardClipboard) {
+     m_portalRemoteDesktop->claimClipboard();
+   }
+ 
++  if (ok && m_wlClipboard && id == kClipboardClipboard && clipboard->open(0)) {
++    const auto [mime, data] = WlClipboardBridge::fromClipboard(clipboard);
++    clipboard->close();
++    if (!mime.empty()) {
++      m_wlClipboard->setData(mime, data);
++    }
++  }
++
+   return ok;
+ }
+ 
+diff --git a/src/lib/platform/EiComputer.h b/src/lib/platform/EiComputer.h
+index b7865285f28b..1bf30b29bb2d 100644
+--- a/src/lib/platform/EiComputer.h
++++ b/src/lib/platform/EiComputer.h
+@@ -19,6 +19,7 @@
+ #include <climits>
+ #include <libei.h>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -35,6 +36,7 @@ class EiKeyState;
+ class PortalRemoteDesktop;
+ class PortalInputCapture;
+ class PortalGlobalShortcuts;
++class WlClipboardBridge;
+ class EiClipboard;
+ 
+ using ClipboardInfo = IComputer::ClipboardInfo;
+@@ -136,6 +138,8 @@ class EiComputer : public PlatformComputer
+   void stopEmulating() const;
+   void cancelIdleEmulationTimer() const;
+   void updatePortalGlobalShortcuts();
++  EiClipboard *localClipboard(ClipboardID id) const;
++  void handleWaylandClipboardChanged(const std::map<std::string, std::string> &data);
+ 
+   static void handleEiLogEvent(ei *ei, const ei_log_priority priority, const char *message, ei_log_context *)
+   {
+@@ -158,6 +162,7 @@ class EiComputer : public PlatformComputer
+ 
+   // clipboard stuff
+   EiClipboard *m_clipboard = nullptr;
++  std::unique_ptr<WlClipboardBridge> m_wlClipboard;
+   size_t m_maximumClipboardSize = INT_MAX;
+ 
+   std::vector<ei_device *> m_eiDevices;
+diff --git a/src/lib/platform/WlClipboardBridge.cpp b/src/lib/platform/WlClipboardBridge.cpp
+new file mode 100644
+index 000000000000..e1d193074b9d
+--- /dev/null
++++ b/src/lib/platform/WlClipboardBridge.cpp
+@@ -0,0 +1,324 @@
++/*
++ * Deskflow -- mouse and keyboard sharing utility
++ * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#include "platform/WlClipboardBridge.h"
++
++#include "base/Log.h"
++#include "base/Unicode.h"
++
++#ifdef HAVE_LIBPORTAL_CLIPBOARD
++#include "platform/PortalClipboard.h"
++#endif
++
++#include <QProcess>
++#include <QProcessEnvironment>
++#include <QStandardPaths>
++
++#include <stdexcept>
++
++namespace deskflow {
++
++namespace {
++
++constexpr int kProcessTimeoutMs = 2000;
++constexpr int kWatchPollMs = 200;
++
++QStringList withMime(QStringList command, const QString &mime)
++{
++  command.append(mime);
++  return command;
++}
++
++} // namespace
++
++WlClipboardBridge::WlClipboardBridge(ChangedCallback onChanged, Commands commands)
++    : m_onChanged{std::move(onChanged)},
++      m_commands{std::move(commands)}
++{
++  // Default-constructed commands are never empty; guard against bad overrides.
++  if (m_commands.list.isEmpty() || m_commands.paste.isEmpty() || m_commands.watch.isEmpty() ||
++      m_commands.copy.isEmpty()) {
++    throw std::invalid_argument("wl clipboard bridge commands must not be empty");
++  }
++}
++
++WlClipboardBridge::~WlClipboardBridge()
++{
++  stop();
++}
++
++bool WlClipboardBridge::isAvailable()
++{
++  const auto env = QProcessEnvironment::systemEnvironment();
++  const auto setting = env.value(QStringLiteral("DESKFLOW_WL_CLIPBOARD"));
++  if (setting == QStringLiteral("0")) {
++    return false;
++  }
++
++  if (env.value(QStringLiteral("WAYLAND_DISPLAY")).isEmpty()) {
++    return false;
++  }
++
++  if (QStandardPaths::findExecutable(QStringLiteral("wl-paste")).isEmpty() ||
++      QStandardPaths::findExecutable(QStringLiteral("wl-copy")).isEmpty()) {
++    LOG_DEBUG("wl-clipboard not found, wayland clipboard bridge disabled");
++    return false;
++  }
++
++  if (setting == QStringLiteral("1")) {
++    return true;
++  }
++
++  // These desktops implement the Clipboard portal, which deskflow already uses.
++  const auto desktop = env.value(QStringLiteral("XDG_CURRENT_DESKTOP"));
++  return !desktop.contains(QStringLiteral("GNOME"), Qt::CaseInsensitive) &&
++         !desktop.contains(QStringLiteral("KDE"), Qt::CaseInsensitive);
++}
++
++void WlClipboardBridge::start()
++{
++  if (m_thread.joinable()) {
++    return;
++  }
++
++  // Seed with the current content so the initial watch event is not treated as a grab.
++  const auto current = readData();
++  {
++    std::scoped_lock lock{m_mutex};
++    m_lastRead = current;
++  }
++
++  m_stopping = false;
++  m_thread = std::thread([this] { watchLoop(); });
++  LOG_INFO("wayland clipboard bridge started");
++}
++
++void WlClipboardBridge::stop()
++{
++  m_stopping = true;
++  if (m_thread.joinable()) {
++    m_thread.join();
++  }
++}
++
++void WlClipboardBridge::setData(const std::string &mime, const std::string &data)
++{
++  {
++    std::scoped_lock lock{m_mutex};
++    if (mime == m_lastWrittenMime && data == m_lastWrittenData) {
++      return;
++    }
++    // Remember it first so the watch event caused by wl-copy is ignored.
++    m_lastWrittenMime = mime;
++    m_lastWrittenData = data;
++  }
++
++  const auto command = withMime(m_commands.copy, QString::fromStdString(mime));
++  QProcess process;
++  // wl-copy forks a server that keeps serving the selection; don't keep pipes open to it.
++  process.setStandardOutputFile(QProcess::nullDevice());
++  process.setStandardErrorFile(QProcess::nullDevice());
++  process.start(command.first(), command.mid(1));
++  if (!process.waitForStarted(kProcessTimeoutMs)) {
++    LOG_WARN("failed to start wl-copy: %s", qPrintable(process.errorString()));
++    return;
++  }
++
++  process.write(data.data(), static_cast<qint64>(data.size()));
++  process.closeWriteChannel();
++  if (!process.waitForFinished(kProcessTimeoutMs) || process.exitCode() != 0) {
++    LOG_WARN("wl-copy did not finish successfully");
++    return;
++  }
++
++  LOG_DEBUG("wayland clipboard set, %s, %zu bytes", mime.c_str(), data.size());
++}
++
++QStringList WlClipboardBridge::listTypes() const
++{
++  QProcess process;
++  process.setStandardErrorFile(QProcess::nullDevice());
++  process.start(m_commands.list.first(), m_commands.list.mid(1));
++  if (!process.waitForFinished(kProcessTimeoutMs)) {
++    process.kill();
++    process.waitForFinished();
++    return {};
++  }
++
++  // wl-paste exits non-zero when the clipboard is empty.
++  if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
++    return {};
++  }
++
++  return QString::fromUtf8(process.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
++}
++
++std::string WlClipboardBridge::readMime(const QString &mime) const
++{
++  const auto command = withMime(m_commands.paste, mime);
++  QProcess process;
++  process.setStandardErrorFile(QProcess::nullDevice());
++  process.start(command.first(), command.mid(1));
++  if (!process.waitForFinished(kProcessTimeoutMs)) {
++    process.kill();
++    process.waitForFinished();
++    return {};
++  }
++
++  if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
++    return {};
++  }
++
++  return process.readAllStandardOutput().toStdString();
++}
++
++WlClipboardBridge::MimeData WlClipboardBridge::readData() const
++{
++  const auto types = listTypes();
++  MimeData data;
++
++  const auto read = [this, &data](const QString &mime, const char *key) {
++    if (auto bytes = readMime(mime); !bytes.empty()) {
++      data[key] = std::move(bytes);
++    }
++  };
++
++  if (types.contains(QLatin1String(kMimePng))) {
++    read(QLatin1String(kMimePng), kMimePng);
++  }
++
++  if (types.contains(QLatin1String(kMimeHtml))) {
++    read(QLatin1String(kMimeHtml), kMimeHtml);
++  }
++
++  for (const auto &mime :
++       {QStringLiteral("text/plain;charset=utf-8"), QStringLiteral("UTF8_STRING"), QStringLiteral("text/plain")}) {
++    if (types.contains(mime)) {
++      read(mime, kMimeText);
++      break;
++    }
++  }
++
++  return data;
++}
++
++bool WlClipboardBridge::toClipboard(const MimeData &data, IClipboard *clipboard)
++{
++  using enum IClipboard::Format;
++  bool added = false;
++
++  if (const auto it = data.find(kMimeText); it != data.end()) {
++    clipboard->add(Text, it->second);
++    added = true;
++  }
++
++  if (const auto it = data.find(kMimeHtml); it != data.end()) {
++    // Some apps (e.g. Firefox) serve text/html as UTF-16.
++    clipboard->add(HTML, Unicode::isUTF8(it->second) ? it->second : Unicode::UTF16ToUTF8(it->second));
++    added = true;
++  }
++
++#ifdef HAVE_LIBPORTAL_CLIPBOARD
++  if (const auto it = data.find(kMimePng); it != data.end()) {
++    const auto png = QByteArray::fromStdString(it->second);
++    if (const auto dib = PortalClipboard::decodeFormat(Bitmap, png); !dib.isEmpty()) {
++      clipboard->add(Bitmap, dib.toStdString());
++      added = true;
++    }
++  }
++#endif
++
++  return added;
++}
++
++std::pair<std::string, std::string> WlClipboardBridge::fromClipboard(const IClipboard *clipboard)
++{
++  using enum IClipboard::Format;
++
++#ifdef HAVE_LIBPORTAL_CLIPBOARD
++  if (clipboard->has(Bitmap)) {
++    const auto dib = QByteArray::fromStdString(clipboard->get(Bitmap));
++    if (const auto png = PortalClipboard::encodeFormat(Bitmap, dib); !png.isEmpty()) {
++      return {kMimePng, png.toStdString()};
++    }
++  }
++#endif
++
++  if (clipboard->has(Text)) {
++    return {kMimeText, clipboard->get(Text)};
++  }
++
++  if (clipboard->has(HTML)) {
++    return {kMimeHtml, clipboard->get(HTML)};
++  }
++
++  return {};
++}
++
++bool WlClipboardBridge::isOwnWrite(const MimeData &data) const
++{
++  // wl-copy may add aliases (e.g. text/plain for text/html), so only compare what we wrote.
++  const auto it = data.find(m_lastWrittenMime);
++  return it != data.end() && it->second == m_lastWrittenData;
++}
++
++void WlClipboardBridge::handleChange()
++{
++  const auto data = readData();
++  if (data.empty()) {
++    return;
++  }
++
++  {
++    std::scoped_lock lock{m_mutex};
++    if (data == m_lastRead) {
++      return;
++    }
++    m_lastRead = data;
++    if (isOwnWrite(data)) {
++      return;
++    }
++  }
++
++  LOG_DEBUG("wayland clipboard changed, %zu formats", data.size());
++  m_onChanged(data);
++}
++
++void WlClipboardBridge::watchLoop()
++{
++  QProcess watcher;
++  watcher.setStandardErrorFile(QProcess::nullDevice());
++  watcher.start(m_commands.watch.first(), m_commands.watch.mid(1));
++  if (!watcher.waitForStarted(kProcessTimeoutMs)) {
++    LOG_ERR("failed to start wl-paste watcher: %s", qPrintable(watcher.errorString()));
++    return;
++  }
++
++  while (!m_stopping) {
++    if (!watcher.waitForReadyRead(kWatchPollMs)) {
++      if (watcher.state() == QProcess::NotRunning) {
++        LOG_ERR("wl-paste watcher exited, wayland clipboard bridge stopped");
++        return;
++      }
++      continue;
++    }
++
++    // Each line is one clipboard change notification.
++    bool changed = false;
++    while (watcher.canReadLine()) {
++      watcher.readLine();
++      changed = true;
++    }
++    if (changed) {
++      handleChange();
++    }
++  }
++
++  watcher.kill();
++  watcher.waitForFinished();
++}
++
++} // namespace deskflow
+diff --git a/src/lib/platform/WlClipboardBridge.h b/src/lib/platform/WlClipboardBridge.h
+new file mode 100644
+index 000000000000..7209301ed5e0
+--- /dev/null
++++ b/src/lib/platform/WlClipboardBridge.h
+@@ -0,0 +1,112 @@
++/*
++ * Deskflow -- mouse and keyboard sharing utility
++ * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#pragma once
++
++#include "deskflow/IClipboard.h"
++
++#include <QString>
++#include <QStringList>
++
++#include <atomic>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++
++namespace deskflow {
++
++//! Commands used to list, read, watch and write the clipboard (overridable for tests)
++/*!
++The mime type is appended as the last argument to \c paste and \c copy.
++*/
++struct WlClipboardCommands
++{
++  QStringList list = {QStringLiteral("wl-paste"), QStringLiteral("--list-types")};
++  QStringList paste = {QStringLiteral("wl-paste"), QStringLiteral("--no-newline"), QStringLiteral("--type")};
++  QStringList watch = {
++      QStringLiteral("wl-paste"), QStringLiteral("--watch"), QStringLiteral("sh"), QStringLiteral("-c"),
++      QStringLiteral("cat >/dev/null; echo")
++  };
++  QStringList copy = {QStringLiteral("wl-copy"), QStringLiteral("--type")};
++};
++
++//! Wayland clipboard bridge based on wl-clipboard
++/*!
++Some compositors (e.g. Hyprland) do not implement the XDG Clipboard portal, so
++the portal-based clipboard never receives any data. This bridge watches the
++local clipboard with `wl-paste --watch` and writes remote clipboard data with
++`wl-copy`, which only requires the wlr data-control protocol.
++
++wl-copy can offer a single mime type, so only one format is written at a time.
++*/
++class WlClipboardBridge
++{
++public:
++  //! Clipboard content keyed by mime type
++  using MimeData = std::map<std::string, std::string>;
++  using ChangedCallback = std::function<void(const MimeData &data)>;
++  using Commands = WlClipboardCommands;
++
++  static constexpr auto kMimeText = "text/plain;charset=utf-8";
++  static constexpr auto kMimeHtml = "text/html";
++  static constexpr auto kMimePng = "image/png";
++
++  explicit WlClipboardBridge(ChangedCallback onChanged, Commands commands = {});
++  ~WlClipboardBridge();
++
++  WlClipboardBridge(const WlClipboardBridge &) = delete;
++  WlClipboardBridge &operator=(const WlClipboardBridge &) = delete;
++
++  //! True when running on Wayland, wl-clipboard is installed and the bridge is not disabled
++  /*!
++  Set DESKFLOW_WL_CLIPBOARD=0 to disable, or =1 to force it on desktops that
++  already provide the Clipboard portal (GNOME, KDE).
++  */
++  static bool isAvailable();
++
++  //! Start watching the local clipboard
++  void start();
++
++  //! Stop watching the local clipboard
++  void stop();
++
++  //! Replace the local clipboard (data received from a remote computer)
++  void setData(const std::string &mime, const std::string &data);
++
++  //! Read the supported formats (text, html, png) of the local clipboard
++  MimeData readData() const;
++
++  //! Fill an open clipboard with the formats in \p data, returns false if none was usable
++  static bool toClipboard(const MimeData &data, IClipboard *clipboard);
++
++  //! Pick the single format to write locally from an open clipboard: image, else text, else html
++  /*!
++  Text wins over html because wl-copy would also expose html as plain text,
++  pasting raw markup into terminals and plain text fields.
++  */
++  static std::pair<std::string, std::string> fromClipboard(const IClipboard *clipboard);
++
++private:
++  QStringList listTypes() const;
++  std::string readMime(const QString &mime) const;
++  bool isOwnWrite(const MimeData &data) const;
++  void watchLoop();
++  void handleChange();
++
++  ChangedCallback m_onChanged;
++  Commands m_commands;
++  std::thread m_thread;
++  std::atomic_bool m_stopping = false;
++  mutable std::mutex m_mutex;
++  MimeData m_lastRead;
++  std::string m_lastWrittenMime;
++  std::string m_lastWrittenData;
++};
++
++} // namespace deskflow
+diff --git a/src/unittests/platform/CMakeLists.txt b/src/unittests/platform/CMakeLists.txt
+index 74163b1732af..91b00b4857ce 100644
+--- a/src/unittests/platform/CMakeLists.txt
++++ b/src/unittests/platform/CMakeLists.txt
+@@ -41,6 +41,13 @@ elseif(UNIX)
+       SOURCE EiKeyStateTests.cpp
+       WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/platform"
+     )
++    create_test(
++      NAME WlClipboardBridgeTests
++      DEPENDS platform
++      LIBS base arch Qt6::Gui
++      SOURCE WlClipboardBridgeTests.cpp
++      WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/platform"
++    )
+   endif()
+ 
+   if (BUILD_X11_SUPPORT)
+diff --git a/src/unittests/platform/WlClipboardBridgeTests.cpp b/src/unittests/platform/WlClipboardBridgeTests.cpp
+new file mode 100644
+index 000000000000..0839251d235c
+--- /dev/null
++++ b/src/unittests/platform/WlClipboardBridgeTests.cpp
+@@ -0,0 +1,253 @@
++/*
++ * Deskflow -- mouse and keyboard sharing utility
++ * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#include "WlClipboardBridgeTests.h"
++
++#include "deskflow/ClipboardTypes.h"
++#include "platform/EiClipboard.h"
++#include "platform/WlClipboardBridge.h"
++
++#include <QBuffer>
++#include <QFile>
++#include <QImage>
++#include <QTemporaryDir>
++
++#include <mutex>
++#include <string>
++#include <vector>
++
++using deskflow::EiClipboard;
++using deskflow::WlClipboardBridge;
++using Format = IClipboard::Format;
++
++namespace {
++
++// Fake wl-clipboard commands backed by a directory: one file per mime plus a "types" listing.
++const QString kFileForMime = QStringLiteral("\"$0/$(printf %s \"$1\" | tr '/;=' '___')\"");
++
++WlClipboardBridge::Commands fakeCommands(const QString &dir)
++{
++  WlClipboardBridge::Commands commands;
++  commands.list = {QStringLiteral("sh"), QStringLiteral("-c"), QStringLiteral("cat \"$0/types\""), dir};
++  commands.paste = {QStringLiteral("sh"), QStringLiteral("-c"), QStringLiteral("cat ") + kFileForMime, dir};
++  commands.watch = {QStringLiteral("sh"), QStringLiteral("-c"), QStringLiteral("while sleep 0.05; do echo; done")};
++  commands.copy = {
++      QStringLiteral("sh"), QStringLiteral("-c"),
++      QStringLiteral("printf '%s\\n' \"$1\" > \"$0/types\"; cat > ") + kFileForMime, dir
++  };
++  return commands;
++}
++
++void writeFile(const QString &path, const QByteArray &data)
++{
++  QFile file(path);
++  QVERIFY(file.open(QIODevice::WriteOnly));
++  file.write(data);
++}
++
++QString fileForMime(const QString &dir, QString mime)
++{
++  return dir + '/' + mime.replace('/', '_').replace(';', '_').replace('=', '_');
++}
++
++// Simulates a local copy offering the given formats.
++void copyLocally(const QString &dir, const std::vector<std::pair<QString, QByteArray>> &formats)
++{
++  QByteArray types;
++  for (const auto &[mime, data] : formats) {
++    writeFile(fileForMime(dir, mime), data);
++    types += mime.toUtf8() + '\n';
++  }
++  writeFile(dir + QStringLiteral("/types"), types);
++}
++
++QByteArray pngImage()
++{
++  QImage image(2, 2, QImage::Format_RGB32);
++  image.fill(Qt::red);
++  QByteArray png;
++  QBuffer buffer(&png);
++  buffer.open(QIODevice::WriteOnly);
++  image.save(&buffer, "PNG");
++  return png;
++}
++
++struct Received
++{
++  std::mutex mutex;
++  std::vector<WlClipboardBridge::MimeData> data;
++
++  size_t count()
++  {
++    std::scoped_lock lock{mutex};
++    return data.size();
++  }
++
++  WlClipboardBridge::ChangedCallback callback()
++  {
++    return [this](const WlClipboardBridge::MimeData &received) {
++      std::scoped_lock lock{mutex};
++      data.push_back(received);
++    };
++  }
++};
++
++} // namespace
++
++void WlClipboardBridgeTests::initTestCase()
++{
++  m_arch.init();
++  m_log.setFilter(LogLevel::Level::Verbose);
++}
++
++void WlClipboardBridgeTests::readData_noClipboard_returnsEmpty()
++{
++  QTemporaryDir dir;
++  QVERIFY(dir.isValid());
++
++  WlClipboardBridge bridge([](const WlClipboardBridge::MimeData &) {}, fakeCommands(dir.path()));
++
++  QVERIFY(bridge.readData().empty());
++}
++
++void WlClipboardBridgeTests::localChange_htmlAndText_callbackReceivesBothOnce()
++{
++  QTemporaryDir dir;
++  QVERIFY(dir.isValid());
++  copyLocally(dir.path(), {{QStringLiteral("text/plain;charset=utf-8"), "initial"}});
++
++  Received received;
++  WlClipboardBridge bridge(received.callback(), fakeCommands(dir.path()));
++  bridge.start();
++
++  // Content present before start is not a local grab.
++  QTest::qWait(300);
++  QCOMPARE(received.count(), size_t{0});
++
++  copyLocally(
++      dir.path(), {{QStringLiteral("text/html"), "<b>hi</b>"}, {QStringLiteral("text/plain;charset=utf-8"), "hi"}}
++  );
++  QTRY_COMPARE_WITH_TIMEOUT(received.count(), size_t{1}, 3000);
++
++  // Further watch events with unchanged content are ignored.
++  QTest::qWait(300);
++  bridge.stop();
++  QCOMPARE(received.count(), size_t{1});
++  const auto &data = received.data.front();
++  QCOMPARE(data.size(), size_t{2});
++  QCOMPARE(data.at(WlClipboardBridge::kMimeHtml), std::string{"<b>hi</b>"});
++  QCOMPARE(data.at(WlClipboardBridge::kMimeText), std::string{"hi"});
++}
++
++void WlClipboardBridgeTests::setData_remoteHtml_writesClipboardWithoutCallback()
++{
++  QTemporaryDir dir;
++  QVERIFY(dir.isValid());
++  copyLocally(dir.path(), {{QStringLiteral("text/plain;charset=utf-8"), "initial"}});
++
++  Received received;
++  WlClipboardBridge bridge(received.callback(), fakeCommands(dir.path()));
++  bridge.start();
++
++  bridge.setData(WlClipboardBridge::kMimeHtml, "<i>from windows</i>");
++
++  const auto data = bridge.readData();
++  QCOMPARE(data.size(), size_t{1});
++  QCOMPARE(data.at(WlClipboardBridge::kMimeHtml), std::string{"<i>from windows</i>"});
++
++  // The watch event caused by our own write must not be echoed back.
++  QTest::qWait(300);
++  bridge.stop();
++  QCOMPARE(received.count(), size_t{0});
++}
++
++void WlClipboardBridgeTests::toClipboard_textHtmlPng_addsAllFormats()
++{
++  EiClipboard clipboard(kClipboardClipboard);
++  const WlClipboardBridge::MimeData data = {
++      {WlClipboardBridge::kMimeText, "hi"},
++      {WlClipboardBridge::kMimeHtml, "<b>hi</b>"},
++      {WlClipboardBridge::kMimePng, pngImage().toStdString()},
++  };
++
++  clipboard.open(0);
++  clipboard.empty();
++  QVERIFY(WlClipboardBridge::toClipboard(data, &clipboard));
++
++  QCOMPARE(clipboard.get(Format::Text), std::string{"hi"});
++  QCOMPARE(clipboard.get(Format::HTML), std::string{"<b>hi</b>"});
++  QVERIFY(clipboard.has(Format::Bitmap));
++
++  // The bitmap round-trips back to an equivalent png.
++  const auto [mime, png] = WlClipboardBridge::fromClipboard(&clipboard);
++  clipboard.close();
++  QCOMPARE(mime, std::string{WlClipboardBridge::kMimePng});
++  QImage image;
++  QVERIFY(image.loadFromData(QByteArray::fromStdString(png), "PNG"));
++  QCOMPARE(image.size(), QSize(2, 2));
++  QCOMPARE(image.pixelColor(0, 0), QColor(Qt::red));
++}
++
++void WlClipboardBridgeTests::toClipboard_utf16Html_convertsToUtf8()
++{
++  EiClipboard clipboard(kClipboardClipboard);
++  const auto html = QStringLiteral("<b>ñ</b>");
++  const auto utf16 = QByteArray(reinterpret_cast<const char *>(html.utf16()), html.size() * 2);
++
++  clipboard.open(0);
++  clipboard.empty();
++  QVERIFY(WlClipboardBridge::toClipboard({{WlClipboardBridge::kMimeHtml, utf16.toStdString()}}, &clipboard));
++
++  QCOMPARE(clipboard.get(Format::HTML), html.toStdString());
++  clipboard.close();
++}
++
++void WlClipboardBridgeTests::fromClipboard_bitmapAndText_prefersPng()
++{
++  EiClipboard clipboard(kClipboardClipboard);
++  clipboard.open(0);
++  clipboard.empty();
++  WlClipboardBridge::toClipboard(
++      {{WlClipboardBridge::kMimeText, "hi"}, {WlClipboardBridge::kMimePng, pngImage().toStdString()}}, &clipboard
++  );
++
++  const auto [mime, data] = WlClipboardBridge::fromClipboard(&clipboard);
++  clipboard.close();
++
++  QCOMPARE(mime, std::string{WlClipboardBridge::kMimePng});
++  QVERIFY(!data.empty());
++}
++
++void WlClipboardBridgeTests::fromClipboard_textAndHtml_prefersText()
++{
++  EiClipboard clipboard(kClipboardClipboard);
++  clipboard.open(0);
++  clipboard.empty();
++  clipboard.add(Format::Text, "hi");
++  clipboard.add(Format::HTML, "<b>hi</b>");
++
++  const auto [mime, data] = WlClipboardBridge::fromClipboard(&clipboard);
++  clipboard.close();
++
++  QCOMPARE(mime, std::string{WlClipboardBridge::kMimeText});
++  QCOMPARE(data, std::string{"hi"});
++}
++
++void WlClipboardBridgeTests::fromClipboard_htmlOnly_returnsHtml()
++{
++  EiClipboard clipboard(kClipboardClipboard);
++  clipboard.open(0);
++  clipboard.empty();
++  clipboard.add(Format::HTML, "<b>hi</b>");
++
++  const auto [mime, data] = WlClipboardBridge::fromClipboard(&clipboard);
++  clipboard.close();
++
++  QCOMPARE(mime, std::string{WlClipboardBridge::kMimeHtml});
++  QCOMPARE(data, std::string{"<b>hi</b>"});
++}
++
++QTEST_MAIN(WlClipboardBridgeTests)
+diff --git a/src/unittests/platform/WlClipboardBridgeTests.h b/src/unittests/platform/WlClipboardBridgeTests.h
+new file mode 100644
+index 000000000000..ffbd7ce7aa82
+--- /dev/null
++++ b/src/unittests/platform/WlClipboardBridgeTests.h
+@@ -0,0 +1,32 @@
++/*
++ * Deskflow -- mouse and keyboard sharing utility
++ * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#pragma once
++
++#include "arch/Arch.h"
++#include "base/Log.h"
++
++#include <QTest>
++
++class WlClipboardBridgeTests : public QObject
++{
++  Q_OBJECT
++
++private Q_SLOTS:
++  void initTestCase();
++  void readData_noClipboard_returnsEmpty();
++  void localChange_htmlAndText_callbackReceivesBothOnce();
++  void setData_remoteHtml_writesClipboardWithoutCallback();
++  void toClipboard_textHtmlPng_addsAllFormats();
++  void toClipboard_utf16Html_convertsToUtf8();
++  void fromClipboard_bitmapAndText_prefersPng();
++  void fromClipboard_textAndHtml_prefersText();
++  void fromClipboard_htmlOnly_returnsHtml();
++
++private:
++  Arch m_arch;
++  Log m_log;
++};
