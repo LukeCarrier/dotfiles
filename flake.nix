@@ -376,6 +376,7 @@
                 bw-cli-tools = callPackage' ./package/bw-cli-tools { };
                 docker-cli-tools = callPackage' ./package/docker-cli-tools { };
                 github-cli-tools = callPackage' ./package/github-cli-tools { };
+                deskflow = callPackage' ./package/deskflow { deskflow = prev.deskflow; };
                 dotfiles-meta = callPackage' ./package/dotfiles-meta { };
                 eis-bridge = callPackage' ./package/eis-bridge { };
                 eww-niri-workspaces = callPackage' ./package/eww-niri-workspaces { };
@@ -406,6 +407,7 @@
                   docker-cli-tools
                   github-cli-tools
                   dotfiles-meta
+                  deskflow
                   eis-bridge
                   eww-niri-workspaces
                   excalidraw-mcp-app

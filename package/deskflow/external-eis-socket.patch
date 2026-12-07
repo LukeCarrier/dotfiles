@@ -1,0 +1,107 @@
+diff --git a/src/lib/deskflow/ClientApp.cpp b/src/lib/deskflow/ClientApp.cpp
+index 1d3c7e06d30e..365a0f38c8b6 100644
+--- a/src/lib/deskflow/ClientApp.cpp
++++ b/src/lib/deskflow/ClientApp.cpp
+@@ -116,7 +116,12 @@ deskflow::Computer *ClientApp::createComputer()
+   if (deskflow::platform::isWayland()) {
+ #if WINAPI_LIBEI
+     LOG_INFO("detected wayland platform");
+-    return new deskflow::Computer(new deskflow::EiComputer(false, getEvents(), true), getEvents());
++    // Compositors without the RemoteDesktop portal (e.g. niri) can still
++    // work through an external EIS socket (see EiComputer::externalEisSocket).
++    const auto eisSocket = deskflow::EiComputer::externalEisSocket();
++    if (!eisSocket.empty())
++      LOG_INFO("external eis socket found, bypassing remote desktop portal: %s", eisSocket.c_str());
++    return new deskflow::Computer(new deskflow::EiComputer(false, getEvents(), eisSocket.empty()), getEvents());
+ #else
+     throw XNoEiSupport();
+ #endif
+diff --git a/src/lib/platform/EiComputer.cpp b/src/lib/platform/EiComputer.cpp
+index 80b16332dfe5..e876eee83e70 100644
+--- a/src/lib/platform/EiComputer.cpp
++++ b/src/lib/platform/EiComputer.cpp
+@@ -26,6 +26,9 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
++#include <sys/socket.h>
++#include <sys/un.h>
+ #include <unistd.h>
+ #include <vector>
+ 
+@@ -39,6 +42,27 @@ struct ScrollRemainder
+ 
+ namespace deskflow {
+ 
++std::string EiComputer::externalEisSocket()
++{
++  std::string path;
++  if (const char *envPath = getenv("DESKFLOW_EIS_SOCKET"); envPath && *envPath)
++    path = envPath;
++  else if (const char *runtimeDir = getenv("XDG_RUNTIME_DIR"); runtimeDir && *runtimeDir)
++    path = std::string(runtimeDir) + "/deskflow-eis.sock";
++  if (path.empty())
++    return path;
++
++  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  if (fd < 0)
++    return {};
++  sockaddr_un addr{};
++  addr.sun_family = AF_UNIX;
++  path.copy(addr.sun_path, sizeof(addr.sun_path) - 1);
++  const bool reachable = ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
++  ::close(fd);
++  return reachable ? path : std::string{};
++}
++
+ EiComputer::EiComputer(bool isPrimary, IEventQueue *events, bool usePortal)
+     : PlatformComputer{events},
+       m_isPrimary{isPrimary},
+@@ -73,8 +97,13 @@ EiComputer::EiComputer(bool isPrimary, IEventQueue *events, bool usePortal)
+       m_clipboard = new EiClipboard(kClipboardClipboard);
+     }
+   } else {
++    // Socket backend for use with an external EIS implementation when the
++    // compositor has no RemoteDesktop portal (see externalEisSocket()).
+     // Note: socket backend does not support reconnections
+-    if (auto rc = ei_setup_backend_socket(m_ei, nullptr); rc != 0) {
++    const auto socketPath = externalEisSocket();
++    if (!socketPath.empty())
++      LOG_INFO("ei: using external socket backend: %s", socketPath.c_str());
++    if (auto rc = ei_setup_backend_socket(m_ei, socketPath.empty() ? nullptr : socketPath.c_str()); rc != 0) {
+       LOG_ERR("ei init error: %s", strerror(-rc));
+       throw std::runtime_error("failed to init ei context");
+     }
+diff --git a/src/lib/platform/EiComputer.h b/src/lib/platform/EiComputer.h
+index 01b0b9484e31..8acfbcd01258 100644
+--- a/src/lib/platform/EiComputer.h
++++ b/src/lib/platform/EiComputer.h
+@@ -19,6 +19,7 @@
+ #include <libei.h>
+ #include <map>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ struct ei;
+@@ -89,6 +90,19 @@ class EiComputer : public PlatformComputer
+   // Send clipboard event (needed by PortalInputCapture)
+   void sendClipboardEvent(EventTypes type, ClipboardID id) const;
+ 
++  // Path of an external EIS socket when one is reachable, or empty when the
++  // XDG RemoteDesktop portal should be used instead.
++  //
++  // Some compositors (e.g. niri) do not implement the RemoteDesktop portal,
++  // so xdp_session_connect_to_eis() can never succeed there. An external EIS
++  // implementation (e.g. eis-bridge, which replays emulated input through
++  // uinput) can be used through a plain socket instead. The path may be
++  // overridden with DESKFLOW_EIS_SOCKET and defaults to
++  // $XDG_RUNTIME_DIR/deskflow-eis.sock. A quick connect probe decides
++  // whether anything is listening, so default behavior is unchanged when it
++  // is not.
++  static std::string externalEisSocket();
++
+   // Local clipboard cache (used by PortalRemoteDesktop to land selection reads)
+   EiClipboard *getClipboardCache() const
+   {

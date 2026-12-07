@@ -212,6 +212,8 @@ rec {
 
   dotfiles-meta = callPackage ./dotfiles-meta { };
 
+  deskflow = pkgs.deskflow;
+
   eis-bridge = pkgs.eis-bridge;
 
   eww-niri-workspaces = callPackage ./eww-niri-workspaces { };
