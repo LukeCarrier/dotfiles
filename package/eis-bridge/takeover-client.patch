@@ -1,0 +1,92 @@
+--- a/eis-bridge.c
++++ b/eis-bridge.c
+@@ -44,6 +44,7 @@
+   struct eis_device *keyboard;
+   int uinput_kbd;
+   int uinput_ptr;
++  struct eis_client *pending;
+   double scroll_acc_x;
+   double scroll_acc_y;
+   bool emulating;
+@@ -440,6 +441,20 @@
+   syn_all(b);
+ }
+ 
++static void accept_client(struct bridge *b, struct eis_client *client)
++{
++  eis_client_connect(client);
++  b->client = eis_client_ref(client);
++  b->seat = eis_client_new_seat(client, "default");
++  eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_POINTER);
++  eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
++  eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_KEYBOARD);
++  eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_BUTTON);
++  eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_SCROLL);
++  eis_seat_add(b->seat);
++  fprintf(stderr, "eis-bridge: client connected, seat added\n");
++}
++
+ static void handle_event(struct bridge *b, struct eis_event *ev)
+ {
+   enum eis_event_type type = eis_event_get_type(ev);
+@@ -452,23 +467,31 @@
+       break;
+     }
+     if (b->client) {
+-      fprintf(stderr, "eis-bridge: already serving a client, rejecting new one\n");
+-      eis_client_disconnect(client);
++      // Deskflow restarts its core after accepting a fingerprint, and the
++      // replacement can connect before the old socket's EOF is processed.
++      // Hold the new client until the old one is fully torn down.
++      fprintf(stderr, "eis-bridge: client restarting, dropping stale session\n");
++      if (b->pending) {
++        eis_client_disconnect(b->pending);
++        eis_client_unref(b->pending);
++        b->pending = NULL;
++      }
++      b->pending = eis_client_ref(client);
++      eis_client_disconnect(b->client);
+       break;
+     }
+-    eis_client_connect(client);
+-    b->client = eis_client_ref(client);
+-    b->seat = eis_client_new_seat(client, "default");
+-    eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_POINTER);
+-    eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
+-    eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_KEYBOARD);
+-    eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_BUTTON);
+-    eis_seat_configure_capability(b->seat, EIS_DEVICE_CAP_SCROLL);
+-    eis_seat_add(b->seat);
+-    fprintf(stderr, "eis-bridge: client connected, seat added\n");
++    accept_client(b, client);
+     break;
+   }
+-  case EIS_EVENT_CLIENT_DISCONNECT:
++  case EIS_EVENT_CLIENT_DISCONNECT: {
++    struct eis_client *client = eis_event_get_client(ev);
++    if (client == b->pending) {
++      eis_client_unref(b->pending);
++      b->pending = NULL;
++      break;
++    }
++    if (client != b->client)
++      break;
+     fprintf(stderr, "eis-bridge: client disconnected\n");
+     drop_devices(b);
+     if (b->seat) {
+@@ -480,7 +503,15 @@
+       eis_client_unref(b->client);
+       b->client = NULL;
+     }
++    if (b->pending) {
++      struct eis_client *next = b->pending;
++      b->pending = NULL;
++      fprintf(stderr, "eis-bridge: accepting replacement client\n");
++      accept_client(b, next);
++      eis_client_unref(next);
++    }
+     break;
++  }
+   case EIS_EVENT_SEAT_BIND:
+     if (b->seat && b->client)
+       create_devices(b, ev);

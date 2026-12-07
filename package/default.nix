@@ -212,6 +212,8 @@ rec {
 
   dotfiles-meta = callPackage ./dotfiles-meta { };
 
+  eis-bridge = pkgs.eis-bridge;
+
   eww-niri-workspaces = callPackage ./eww-niri-workspaces { };
 
   excalidraw-mcp-app = callPackage ./excalidraw-mcp-app { };
