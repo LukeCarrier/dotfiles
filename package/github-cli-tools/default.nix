@@ -6,6 +6,16 @@ let
   githubDependabotMerge = pkgs.writeShellScriptBin "github-dependabot-merge" (
     builtins.readFile ./github-dependabot-merge.sh
   );
+  githubPrBlockers = pkgs.writeShellApplication {
+    name = "github-pr-blockers";
+    runtimeInputs = [
+      pkgs.gh
+      pkgs.python3
+    ];
+    text = ''
+      exec python3 ${./github-pr-blockers.py} "$@"
+    '';
+  };
   githubSyncStack = pkgs.writeShellScriptBin "github-sync-stack" (
     builtins.readFile ./github-sync-stack.sh
   );
@@ -26,6 +36,7 @@ pkgs.symlinkJoin {
   paths = [
     githubCloneMany
     githubDependabotMerge
+    githubPrBlockers
     githubSyncStack
     githubWorkflowsReferencing
     stripGithubTimestamps
