@@ -60,6 +60,9 @@
     hostName = "luke-w0rkhorse";
     domain = "peacehaven.carrier.family";
     hostId = "facd967a";
+    firewall.extraInputRules = ''
+      iifname "wlp0s20f3" ip saddr 192.168.9.77 ip daddr 192.168.9.18 tcp dport 24800 accept comment "Deskflow Wi-Fi client"
+    '';
   };
 
   boot.zfs = {
