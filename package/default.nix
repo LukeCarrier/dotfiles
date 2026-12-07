@@ -239,6 +239,8 @@ rec {
 
   inherit (pkgs) niri;
 
+  inherit (pkgs) niri-input-portal;
+
   nixos-anywhere = pkgs.nixos-anywhere.overrideAttrs (oldAttrs: {
     postPatch = (oldAttrs.postPatch or "") + ''
       substituteInPlace src/nixos-anywhere.sh \

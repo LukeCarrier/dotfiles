@@ -389,6 +389,7 @@
                 kubernetes-client-tools = callPackage' ./package/kubernetes-client-tools { };
                 mcp-remote = callPackage' ./package/mcp-remote { };
                 monaspace-fonts = callPackage' ./package/monaspace-fonts { };
+                niri-input-portal = callPackage' ./package/niri-input-portal { };
                 nx-tools = callPackage' ./package/nx-tools { };
                 obsbot-camera-control = callPackage' ./package/obsbot-camera-control { };
                 onepassword-tools = callPackage' ./package/onepassword-tools { };
@@ -416,6 +417,7 @@
                   kubernetes-client-tools
                   mcp-remote
                   monaspace-fonts
+                  niri-input-portal
                   nx-tools
                   onepassword-tools
                   rift
