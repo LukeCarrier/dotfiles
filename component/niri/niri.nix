@@ -165,6 +165,7 @@ in
     xdg.portal = {
       enable = true;
       extraPortals = with pkgs; [
+        niri-input-portal
         xdg-desktop-portal-gtk
         xdg-desktop-portal-gnome
       ];
@@ -174,6 +175,8 @@ in
           "gnome"
         ];
         "org.freedesktop.impl.portal.Access" = "gtk";
+        "org.freedesktop.impl.portal.Clipboard" = "niri-input";
+        "org.freedesktop.impl.portal.InputCapture" = "niri-input";
         "org.freedesktop.impl.portal.Notification" = "gtk";
         "org.freedesktop.impl.portal.ScreenCast" = "gnome";
         "org.freedesktop.impl.portal.Secret" = "gnome-keyring";
@@ -399,6 +402,14 @@ in
             "${mainMod}+Escape" = {
               action = toggle-keyboard-shortcuts-inhibit;
               hotkey-overlay.title = "Toggle keyboard shortcut inhibiting";
+            };
+            "${mainMod}+${moveMod}+Escape" = {
+              allow-inhibiting = false;
+              action = spawn [
+                (getExe pkgs.niri-input-portal)
+                "--release"
+              ];
+              hotkey-overlay.title = "Release captured keyboard and pointer";
             };
             "Print" = {
               action.screenshot = [ ];
