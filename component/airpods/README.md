@@ -26,14 +26,20 @@ control and ear detection.
   so there's a sink to play through. They're only claimed once it exists, and
   only if another device is playing; idle AirPods accept the stream PipeWire
   starts. If it still isn't flowing two seconds later, the stream is restarted.
+  After a handoff fails, the next one waits 30 seconds, since players such as
+  YouTube report Playing again every few seconds while buffering.
 - When another device takes the AirPods, only the players playing to them here
   are paused. The AirPods are taken back when that device stops only if
   something here is still playing to them.
-- The daemon keeps the AirPods' control channel connected, retrying after 2, 4,
-  8 and 16 seconds and then every 30 seconds, so they come back once they're out
-  of the case and in range. That connection doesn't take audio from another
-  device. It also reconnects them if you disconnect them here; stop the service
-  to keep them off this machine.
+- The daemon keeps the AirPods' control channel connected. While they're
+  unreachable it retries after 2, 4, 8, 16 and 32 seconds and then every
+  minute, so they come back once they're out of the case and in range. While
+  another device is using them, the AirPods end this machine's session within
+  seconds. After that the daemon waits 5, 10, 20 and then 30 minutes between
+  attempts, until a session lasts a minute or something else connects them
+  here. The connection doesn't take audio from another device. It also
+  reconnects them if you disconnect them here; stop the service to keep them
+  off this machine.
 
 Follow it with `journalctl --user -u airpods-handoff -f`.
 

@@ -29,7 +29,7 @@ index 88967c8..61ff29b 100644
  
  #endif // BLUEZ_H
 diff --git a/main.cpp b/main.cpp
-index 01a6632..e992a64 100644
+index dc217e4..7e29d79 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -47,33 +47,30 @@ public:
@@ -77,7 +77,7 @@ index 01a6632..e992a64 100644
  
          // Don't request notifications yet - wait for FEATURES_ACK
      }
-@@ -91,9 +88,8 @@ private slots:
+@@ -91,9 +88,9 @@ private slots:
              std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Received FEATURES_ACK - requesting notifications" << std::endl;
              socket->write(Packets::Connection::REQUEST_NOTIFICATIONS);
              aacpReady = true;
@@ -85,11 +85,12 @@ index 01a6632..e992a64 100644
 -            // Start tracking notification health from now
 -            lastNotificationTime = QDateTime::currentMSecsSinceEpoch();
 +            handshakeTimer->stop();
-+            reconnectAttempts = 0;
++            sessionStartedAt = QDateTime::currentMSecsSinceEpoch();
++            failedAttempts = 0;
              return;
          }
  
-@@ -101,9 +97,6 @@ private slots:
+@@ -101,9 +98,6 @@ private slots:
          if (data.startsWith(Packets::AudioSource::HEADER)) {
              auto newSource = Packets::AudioSource::parse(data);
              if (newSource.isValid) {
@@ -99,30 +100,43 @@ index 01a6632..e992a64 100644
                  QString typeStr = (newSource.type == Packets::AudioSource::NONE) ? "NONE" :
                                  (newSource.type == Packets::AudioSource::CALL) ? "CALL" : "MEDIA";
                  std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Audio source: " << newSource.deviceMac.toHex().toStdString()
-@@ -185,55 +178,50 @@ private slots:
-         std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Socket disconnected!" << std::endl;
+@@ -183,58 +177,63 @@ private slots:
  
-         // Clear state since we can't get updates anymore
-+        handshakeTimer->stop();
+     void onDisconnected() {
+         std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Socket disconnected!" << std::endl;
++        connectionEnded();
++    }
+ 
+-        // Clear state since we can't get updates anymore
++    void onHandshakeTimeout() {
++        // Another app may hold the AirPods' control session; don't fight it
++        std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] No answer to the handshake - "
++                  << "is LibrePods or another app using the AirPods' control channel? "
++                  << "Not reconnecting until the AirPods disconnect or reconnect" << std::endl;
++        controlChannelBusy = true;
++        closeSocket();
          aacpReady = false;
          currentSource = Packets::AudioSource::Info();
-         shouldReclaimOnNone = false;
+-        shouldReclaimOnNone = false;
 -        lastNotificationTime = 0;  // Reset notification tracking
--
++    }
+ 
 -        // Don't schedule reconnection if already scheduled
 -        if (reconnectTimer) {
--            return;
--        }
--
++    void onBluezPropertiesChanged(const QString &, const QVariantMap &changed, const QStringList &,
++                                  const QDBusMessage &message) {
++        if (!changed.contains("Connected") || !message.path().endsWith(deviceSuffix())) {
+             return;
+         }
++        devicePath = message.path();
+ 
 -        // Calculate exponential backoff delay (2s, 4s, 8s, max 30s)
 -        int delay = std::min(2000 * (1 << reconnectAttempts), 30000);
 -        reconnectAttempts++;
- 
+-
 -        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Scheduling reconnection in "
 -                 << delay / 1000 << "s (attempt " << reconnectAttempts << ")" << std::endl;
-+        scheduleReconnect();
-+    }
- 
+-
 -        // Try to reconnect after delay
 -        reconnectTimer = new QTimer(this);
 -        reconnectTimer->setSingleShot(true);
@@ -133,62 +147,63 @@ index 01a6632..e992a64 100644
 -            connectToAirPods();
 -        });
 -        reconnectTimer->start(delay);
-+    void onHandshakeTimeout() {
-+        // Another app may hold the AirPods' control session; don't fight it
-+        std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] No answer to the handshake - "
-+                  << "is LibrePods or another app using the AirPods' control channel? "
-+                  << "Not reconnecting until the AirPods reconnect" << std::endl;
-+        controlChannelBusy = true;
-+        closeSocket();
-+        aacpReady = false;
-+        currentSource = Packets::AudioSource::Info();
-     }
- 
+-    }
+-
 -    void checkNotificationHealth() {
 -        // If socket is not connected, nothing to check
 -        if (!isSocketConnected()) {
-+    void onBluezPropertiesChanged(const QString &, const QVariantMap &changed, const QStringList &,
-+                                  const QDBusMessage &message) {
-+        if (!changed.contains("Connected") || !message.path().endsWith(deviceSuffix())) {
-             return;
-         }
-+        devicePath = message.path();
- 
--        // Check if we've received any notifications recently (5 minutes threshold)
--        qint64 now = QDateTime::currentMSecsSinceEpoch();
--        qint64 timeSinceLastNotification = now - lastNotificationTime;
--        const qint64 NOTIFICATION_TIMEOUT = 5 * 60 * 1000;  // 5 minutes
--
--        if (lastNotificationTime > 0 && timeSinceLastNotification > NOTIFICATION_TIMEOUT) {
--            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] No notifications for "
--                     << timeSinceLastNotification / 60000 << " minutes - socket may be dead" << std::endl;
--            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Forcing socket reconnection..." << std::endl;
--
--            // Force disconnect and reconnect
--            if (socket) {
--                socket->disconnectFromService();
 +        const bool connected = changed.value("Connected").toBool();
 +        if (connected == bluezConnected) {
 +            return;
 +        }
 +        bluezConnected = connected;
-+        reconnectAttempts = 0;
 +        controlChannelBusy = false;
-+        cancelReconnect();
 +
-+        if (connected) {
-+            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods connected to this machine" << std::endl;
-+            // Let BlueZ and PipeWire finish connecting their profiles first
-+            if (!isSocketBusy()) {
-+                scheduleReconnect(1000);
-             }
-+        } else {
++        if (!connected) {
 +            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods disconnected from this machine" << std::endl;
-+            scheduleReconnect();
++            // A connected control channel reports its own disconnection
++            if (!isSocketBusy()) {
++                scheduleReconnect();
++            }
+             return;
          }
+ 
+-        // Check if we've received any notifications recently (5 minutes threshold)
+-        qint64 now = QDateTime::currentMSecsSinceEpoch();
+-        qint64 timeSinceLastNotification = now - lastNotificationTime;
+-        const qint64 NOTIFICATION_TIMEOUT = 5 * 60 * 1000;  // 5 minutes
++        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods connected to this machine" << std::endl;
++        // Our own connection attempt brings the link up before the control channel connects
++        if (isSocketBusy()) {
++            return;
++        }
+ 
+-        if (lastNotificationTime > 0 && timeSinceLastNotification > NOTIFICATION_TIMEOUT) {
+-            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] No notifications for "
+-                     << timeSinceLastNotification / 60000 << " minutes - socket may be dead" << std::endl;
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Forcing socket reconnection..." << std::endl;
++        // Something else connected them (you, the AirPods themselves or a handoff), so they're
++        // free again. Let BlueZ and PipeWire finish connecting their profiles first.
++        failedAttempts = 0;
++        rejections = 0;
++        cancelReconnect();
++        scheduleReconnect(1000);
++    }
+ 
+-            // Force disconnect and reconnect
+-            if (socket) {
+-                socket->disconnectFromService();
+-            }
++    void onBluezDisconnected(const QString &reason, const QString &message, const QDBusMessage &signal) {
++        if (!signal.path().endsWith(deviceSuffix())) {
++            return;
+         }
++        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] BlueZ: " << message.toStdString()
++                  << " (" << reason.toStdString() << ")" << std::endl;
      }
  
-@@ -282,37 +270,84 @@ private slots:
+     void onStateChanged(QBluetoothSocket::SocketState state) {
+@@ -282,37 +281,118 @@ private slots:
                  std::cerr << std::endl;
          }
  
@@ -199,13 +214,13 @@ index 01a6632..e992a64 100644
 -            error == QBluetoothSocket::SocketError::NetworkError) {
 +        // A failed connection attempt reports an error but leaves the socket "connecting"
 +        if (!isSocketConnected()) {
-+            handshakeTimer->stop();
 +            closeSocket();
-+            aacpReady = false;
-+            scheduleReconnect();
++            connectionEnded();
 +        }
 +    }
-+
+ 
+-            // Don't retry if already scheduled
+-            if (reconnectTimer) {
 +private:
 +    // Reconnect as soon as the AirPods connect to this machine, rather than waiting out the backoff
 +    void watchBluez() {
@@ -216,6 +231,9 @@ index 01a6632..e992a64 100644
 +        if (!watching) {
 +            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to watch BlueZ for connection changes" << std::endl;
 +        }
++        QDBusConnection::systemBus().connect(
++            Bluez::SERVICE, QString(), Bluez::DEVICE_INTERFACE, "Disconnected",
++            this, SLOT(onBluezDisconnected(QString,QString,QDBusMessage)));
 +
 +        const QString path = bluezDevicePath();
 +        bluezConnected = !path.isEmpty() && Bluez::isConnected(path);
@@ -226,24 +244,55 @@ index 01a6632..e992a64 100644
 +        return "/dev_" + QString(airpodsMac).toUpper().replace(':', '_');
 +    }
 +
-+    // Connecting pages the AirPods when they aren't connected here, which brings them back once
-+    // they're out of the case and in range. A connection alone doesn't move their audio.
++    // Works out why the control channel went away and when to try again
++    void connectionEnded() {
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        handshakeTimer->stop();
++        aacpReady = false;
++        currentSource = Packets::AudioSource::Info();
++        shouldReclaimOnNone = false;
++
++        if (sessionStartedAt == 0) {
++            failedAttempts++;
++        } else if (now - sessionStartedAt < STABLE_SESSION_MS) {
++            // While another device is using them, the AirPods end this machine's session within seconds
++            rejections++;
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods ended the session after "
++                      << (now - sessionStartedAt) / 1000.0 << "s - another device is probably using them" << std::endl;
++        } else {
++            failedAttempts = 0;
++            rejections = 0;
++        }
++        sessionStartedAt = 0;
++
++        scheduleReconnect();
++    }
++
++    // An attempt pages the AirPods unless they're already connected here. Retry unreachable
++    // AirPods after 2, 4, 8, 16 and 32 seconds, then every minute, so they come back once they're
++    // out of the case. Once they've ended a session because another device is using them, each
++    // attempt only gets dropped again, so wait 5, 10, 20 and then 30 minutes until a session lasts
++    // or something else connects them.
++    int reconnectDelay() const {
++        const int unreachable = failedAttempts == 0 ? 2000 : std::min(2000 << std::min(failedAttempts - 1, 5), 60000);
++        if (rejections == 0) {
++            return unreachable;
++        }
++        return std::max(unreachable, std::min(300000 << std::min(rejections - 1, 3), 1800000));
++    }
++
 +    void scheduleReconnect(int delay = -1) {
 +        if (reconnectTimer || controlChannelBusy) {
 +            return;
 +        }
 +
 +        if (delay < 0) {
-+            // 2s, 4s, 8s, 16s, then every 30s
-+            delay = std::min(2000 << std::min(reconnectAttempts, 4), 30000);
-+            reconnectAttempts++;
++            delay = reconnectDelay();
 +        }
 +
 +        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Scheduling reconnection in "
-+                 << delay / 1000.0 << "s (attempt " << reconnectAttempts << ")" << std::endl;
- 
--            // Don't retry if already scheduled
--            if (reconnectTimer) {
++                 << delay / 1000.0 << "s" << std::endl;
++
 +        reconnectTimer = new QTimer(this);
 +        reconnectTimer->setSingleShot(true);
 +        connect(reconnectTimer, &QTimer::timeout, this, [this]() {
@@ -261,7 +310,9 @@ index 01a6632..e992a64 100644
 +        });
 +        reconnectTimer->start(delay);
 +    }
-+
+ 
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Scheduling reconnection in "
+-                     << delay / 1000 << "s (attempt " << reconnectAttempts << ")" << std::endl;
 +    void cancelReconnect() {
 +        if (reconnectTimer) {
 +            reconnectTimer->stop();
@@ -270,9 +321,6 @@ index 01a6632..e992a64 100644
 +        }
 +    }
  
--            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Scheduling reconnection in "
--                     << delay / 1000 << "s (attempt " << reconnectAttempts << ")" << std::endl;
--
 -            reconnectTimer = new QTimer(this);
 -            reconnectTimer->setSingleShot(true);
 -            connect(reconnectTimer, &QTimer::timeout, this, [this]() {
@@ -296,20 +344,19 @@ index 01a6632..e992a64 100644
      // Another device started playing or took a call.
      void onRemoteTookAudio() {
          if (remoteTakeoverCheckPending || !media->mediaPlayingToAirPods()) {
-@@ -360,6 +395,12 @@ private:
-             }
-         }
+@@ -429,6 +509,11 @@ private:
  
-+        // Claiming needs the control channel now, not after a reconnect backoff
-+        if (!aacpReady && bluezConnected && !isSocketBusy()) {
-+            cancelReconnect();
-+            connectToAirPods();
-+        }
-+
-         handoffTimer->start();
-         pollHandoff();
-     }
-@@ -480,11 +521,7 @@ private:
+         if (audioReadyAt == 0) {
+             audioReadyAt = now;
++            // Claiming needs the control channel now, not after a reconnect backoff
++            if (!aacpReady && !isSocketBusy()) {
++                cancelReconnect();
++                connectToAirPods();
++            }
+         }
+         // Connecting A2DP brings the link up; give the control channel a moment to follow
+         if (!aacpReady && now - audioReadyAt < 8000) {
+@@ -488,12 +573,9 @@ private:
      void connectToAirPods() {
          std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connecting to AirPods..." << std::endl;
  
@@ -320,9 +367,11 @@ index 01a6632..e992a64 100644
 -        }
 +        closeSocket();
          aacpReady = false;
++        sessionStartedAt = 0;
  
          socket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol, this);
-@@ -507,6 +544,8 @@ private:
+ 
+@@ -515,6 +597,8 @@ private:
      QBluetoothSocket *socket = nullptr;
      MediaController *media = nullptr;
      Packets::AudioSource::Info currentSource;
@@ -331,9 +380,16 @@ index 01a6632..e992a64 100644
      bool aacpReady = false;  // Handshake done and notifications requested
      bool shouldReclaimOnNone = false;  // Another device took audio while Linux was playing
      bool remoteTakeoverCheckPending = false;
-@@ -520,8 +559,7 @@ private:
+@@ -527,10 +611,13 @@ private:
+     qint64 handoffFinishedAt = 0;
+     qint64 handoffFailedAt = 0;
      QTimer *handoffTimer = nullptr;
-     int reconnectAttempts = 0;  // Track reconnection attempts for exponential backoff
+-    int reconnectAttempts = 0;  // Track reconnection attempts for exponential backoff
++    // A session the AirPods end sooner than this counts as them refusing the connection
++    static constexpr qint64 STABLE_SESSION_MS = 60000;
++    int failedAttempts = 0;  // Consecutive connection attempts that didn't complete the handshake
++    int rejections = 0;  // Consecutive sessions the AirPods ended soon after the handshake
++    qint64 sessionStartedAt = 0;  // When the current session completed the handshake, or 0
      QTimer *reconnectTimer = nullptr;  // Timer for reconnection attempts
 -    QTimer *keepaliveTimer = nullptr;  // Timer to check notification health
 -    qint64 lastNotificationTime = 0;  // Timestamp of last received AUDIO_SOURCE notification

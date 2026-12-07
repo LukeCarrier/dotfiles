@@ -81,7 +81,7 @@ index 0000000..88967c8
 +
 +#endif // BLUEZ_H
 diff --git a/main.cpp b/main.cpp
-index 3f771ff..1c488c7 100644
+index 3f771ff..275b4c5 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -5,7 +5,12 @@
@@ -169,20 +169,27 @@ index 3f771ff..1c488c7 100644
          currentSource = Packets::AudioSource::Info();
          lastActiveSource = Packets::AudioSource::Info();
          shouldReclaimOnNone = false;
-@@ -308,6 +305,145 @@ private slots:
+@@ -308,6 +305,153 @@ private slots:
      }
  
  private:
 +    // A claim moves the AirPods away from the other device, so only send it once
 +    // this machine has an A2DP sink for them to play from.
 +    void startHandoff() {
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
 +        // Players can report Playing twice in a row; don't restart the stream for the second
-+        if (handoffPending || QDateTime::currentMSecsSinceEpoch() - handoffFinishedAt < 5000) {
++        if (handoffPending || now - handoffFinishedAt < 5000) {
++            return;
++        }
++        // Each attempt pages the AirPods, and players such as YouTube toggle between Playing and
++        // Paused while buffering, so leave a gap after an attempt that failed
++        if (now - handoffFailedAt < 30000) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Not retrying within 30s of a failed handoff" << std::endl;
 +            return;
 +        }
 +
 +        handoffPending = true;
-+        handoffStartedAt = QDateTime::currentMSecsSinceEpoch();
++        handoffStartedAt = now;
 +        audioReadyAt = 0;
 +        a2dpProfileRequested = false;
 +
@@ -303,6 +310,7 @@ index 3f771ff..1c488c7 100644
 +    void abandonHandoff() {
 +        handoffPending = false;
 +        handoffTimer->stop();
++        handoffFailedAt = QDateTime::currentMSecsSinceEpoch();
 +    }
 +
 +    QString bluezDevicePath() {
@@ -315,7 +323,7 @@ index 3f771ff..1c488c7 100644
      void connectToAirPods() {
          std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connecting to AirPods..." << std::endl;
  
-@@ -316,6 +452,7 @@ private:
+@@ -316,6 +460,7 @@ private:
              socket->disconnect();
              socket->deleteLater();
          }
@@ -323,7 +331,7 @@ index 3f771ff..1c488c7 100644
  
          socket = new QBluetoothSocket(QBluetoothServiceInfo::L2capProtocol, this);
  
-@@ -332,12 +469,20 @@ private:
+@@ -332,12 +477,21 @@ private:
      }
  
      QString airpodsMac;
@@ -340,6 +348,7 @@ index 3f771ff..1c488c7 100644
 +    qint64 handoffStartedAt = 0;
 +    qint64 audioReadyAt = 0;  // When the A2DP sink appeared during a handoff
 +    qint64 handoffFinishedAt = 0;
++    qint64 handoffFailedAt = 0;
 +    QTimer *handoffTimer = nullptr;
      int reconnectAttempts = 0;  // Track reconnection attempts for exponential backoff
      QTimer *reconnectTimer = nullptr;  // Timer for reconnection attempts

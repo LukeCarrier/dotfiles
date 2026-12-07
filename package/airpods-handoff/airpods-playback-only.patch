@@ -1,5 +1,5 @@
 diff --git a/main.cpp b/main.cpp
-index 1c488c7..01a6632 100644
+index 275b4c5..dc217e4 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -9,6 +9,7 @@
@@ -180,7 +180,7 @@ index 1c488c7..01a6632 100644
      // A claim moves the AirPods away from the other device, so only send it once
      // this machine has an A2DP sink for them to play from.
      void startHandoff() {
-@@ -474,9 +507,11 @@ private:
+@@ -482,9 +515,11 @@ private:
      QBluetoothSocket *socket = nullptr;
      MediaController *media = nullptr;
      Packets::AudioSource::Info currentSource;
