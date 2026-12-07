@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   fetchFromGitHub,
+  fetchurl,
   pkg-config,
   libxkbcommon,
 }:
@@ -17,6 +18,15 @@ rustPlatform.buildRustPackage {
   };
 
   cargoHash = "sha256-UD9jSOyY+p7JbgvfzI1zcRisITFvjGoKWscvqzylldg=";
+
+  patches = [
+    # Qingswe/niri-input-portal#7: forward compositor shortcuts during capture.
+    (fetchurl {
+      name = "niri-input-portal-pr-7.patch";
+      url = "https://github.com/flurdy/niri-input-portal/compare/49f82a63ca53b0137ad4eea08f4cd9d72642a22b...6b2abe4b44b94113421ef6168dacea3621af6a94.diff";
+      hash = "sha256-s1TTV1WsnK6gcZVXC0Dbo6KCjiyKP+JuA3oY68DGZBU=";
+    })
+  ];
 
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ libxkbcommon ];
