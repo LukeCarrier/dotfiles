@@ -27,11 +27,9 @@ in
     ../../../../component/gnome-headless/gnome-headless.nix
     ../../../../component/vicinae/vicinae.nix
     ../../../../component/noctalia/noctalia.nix
-    ../../../../component/swayidle/swayidle.nix
-    ../../../../component/swaylock/swaylock.nix
-    ../../../../component/mako/mako.nix
     ../../../../component/niri/niri.nix
     ../../../../component/niri/nirivana.nix
+    ../../../../component/deskflow/deskflow.nix
     ../../../../component/bash/bash.nix
     ../../../../component/fish/fish.nix
     ../../../../component/fish/default.nix

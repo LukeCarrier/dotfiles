@@ -29,6 +29,7 @@ in
     ../../../../component/noctalia/noctalia.nix
     ../../../../component/niri/niri.nix
     ../../../../component/niri/nirivana.nix
+    ../../../../component/deskflow/deskflow.nix
     ../../../../component/bash/bash.nix
     ../../../../component/fish/fish.nix
     ../../../../component/fish/default.nix
