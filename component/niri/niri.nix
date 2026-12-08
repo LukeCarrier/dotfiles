@@ -815,6 +815,7 @@ in
           {
             matches = [
               { title = " is sharing your screen.$"; }
+              { title = "^Live Caption$"; }
               { title = "^Picture-in-Picture$"; }
               {
                 app-id = "^google-chrome$";
