@@ -259,6 +259,7 @@
                   ./package/airpods-handoff/connect-audio-profile.patch
                   ./package/airpods-handoff/airpods-playback-only.patch
                   ./package/airpods-handoff/reconnect-while-connected.patch
+                  ./package/airpods-handoff/restore-after-drop.patch
                 ];
               });
             })

@@ -31,16 +31,26 @@ control and ear detection.
 - When another device takes the AirPods, only the players playing to them here
   are paused. The AirPods are taken back when that device stops only if
   something here is still playing to them.
-- The daemon only talks to the AirPods while they're connected to this machine.
-  It never pages them in the background: a page can make the AirPods drop the
-  device they're playing from, so an idle machine running the daemon could take
-  them. Only a handoff, when something here starts playing to them, connects
-  them. After they leave, they come back when you play to them here, connect
-  them yourself, or they reconnect on their own.
+- The daemon only talks to the AirPods while they're connected to this machine,
+  and only pages them in two cases, since a page can make the AirPods drop the
+  device they're playing from:
+  - **A handoff**, when something here starts playing to them.
+  - **After they drop this machine** without another device taking them, as they
+    do when you take one bud out. They don't answer while the bud is out, so the
+    daemon pages them 2 seconds later, then 5 seconds after each failed attempt
+    for 2 minutes and every 25 seconds after that, for up to 10 minutes. Once
+    they answer it connects A2DP, or hands them whatever is playing here. A play
+    whose page fails starts the same retries. It leaves the AirPods alone if a
+    device joined them or was playing on them as they dropped this machine, and
+    if they drop it again within a minute of it reconnecting.
+- Pages are a plain L2CAP connection to the AirPods' SDP server, not a BlueZ
+  connection request. When BlueZ's own page times out it tries LE next, and it
+  refuses every other connection to the AirPods (`br-connection-busy`) until
+  that gives up, which took over 30 seconds here.
 - Every machine that runs the daemon needs this version. Earlier versions
   connect to the AirPods when nothing on that machine is playing to them, most
   of them every 30 seconds while the AirPods are away and 2 seconds after the
-  AirPods drop them.
+  AirPods drop them, even when another device took them.
 
 Follow it with `journalctl --user -u airpods-handoff -f`. The log lists the
 devices the AirPods report as connected and the routing messages Apple devices
@@ -74,6 +84,11 @@ dconf write /org/blueman/plugins/autoconnect/services "[('AA:BB:CC:DD:EE:FF', '0
 
 The plugin re-reads the list on every run, so blueman-applet doesn't need a
 restart.
+
+[`component/blueman/home.nix`](../blueman/home.nix) turns the plugin off. An
+applet that was already running keeps calling it every 60 seconds until it
+restarts, because unloading the plugin doesn't stop its timer, so clear the list
+as well.
 
 ## LibrePods and handoff together
 

@@ -1,0 +1,493 @@
+diff --git a/main.cpp b/main.cpp
+index effb35e..7ddfe6f 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -10,7 +10,16 @@
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
+ #include <QHash>
++#include <QSet>
++#include <QSocketNotifier>
++#include <QtEndian>
++#include <cerrno>
++#include <cstring>
++#include <functional>
+ #include <iostream>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <utility>
+ #include "bluez.h"
+ #include "packets.h"
+ #include "media/mediacontroller.h"
+@@ -19,6 +28,20 @@ QString getTimestamp() {
+     return QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
+ }
+ 
++// struct sockaddr_l2 from <bluetooth/l2cap.h>
++#ifndef AF_BLUETOOTH
++#define AF_BLUETOOTH 31
++#endif
++static constexpr int BTPROTO_L2CAP = 0;
++struct L2capAddress {
++    sa_family_t family;
++    quint16 psm;
++    quint8 bdaddr[6];
++    quint16 cid;
++    quint8 bdaddrType;
++};
++static_assert(sizeof(L2capAddress) == 14, "L2capAddress must match struct sockaddr_l2");
++
+ class AirPodsHandoff : public QObject {
+     Q_OBJECT
+ 
+@@ -55,6 +78,13 @@ public:
+         watchBluez();
+     }
+ 
++    ~AirPodsHandoff() override {
++        closeLink();
++        if (pageFd >= 0) {
++            ::close(pageFd);
++        }
++    }
++
+     bool isSocketConnected() const {
+         return socket && socket->isOpen() && socket->state() == QBluetoothSocket::SocketState::ConnectedState;
+     }
+@@ -67,6 +97,10 @@ private slots:
+     void onConnected() {
+         std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connected to AirPods" << std::endl;
+         cancelReconnect();
++        // The first list of connected devices in a session is what later ones are compared with
++        peersKnown = false;
++        peers.clear();
++        newPeerAt = 0;
+ 
+         // Send handshake
+         socket->write(Packets::Connection::HANDSHAKE);
+@@ -128,11 +162,21 @@ private slots:
+         // The rest is logged so that the journal shows which device took the AirPods
+         if (data.startsWith(Packets::ConnectedDevices::HEADER)) {
+             QStringList devices;
++            QSet<QByteArray> current;
+             for (const QByteArray &mac : Packets::ConnectedDevices::parse(data)) {
+                 devices << describeDevice(mac);
++                if (!isLocalMac(mac)) {
++                    current.insert(mac);
++                }
+             }
+             std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods are connected to: "
+                       << devices.join(", ").toStdString() << std::endl;
++            // A device joining just before the AirPods drop this machine is the one taking them
++            if (peersKnown && !(current - peers).isEmpty()) {
++                newPeerAt = QDateTime::currentMSecsSinceEpoch();
++            }
++            peers = current;
++            peersKnown = true;
+         } else if (data.startsWith(Packets::OwnsConnection::HEADER) && data.size() >= 8 &&
+                    static_cast<quint8>(data.at(6)) == 0x06) {
+             std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods say this machine "
+@@ -229,10 +273,19 @@ private slots:
+             std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods disconnected from this machine - waiting for them to connect again" << std::endl;
+             // Reconnecting now would page them
+             cancelReconnect();
++            // The control channel can't outlive the link, but its socket doesn't always report closing
++            if (isSocketBusy()) {
++                closeSocket();
++                connectionEnded();
++            }
+             return;
+         }
+ 
+         std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] AirPods connected to this machine" << std::endl;
++        // A reconnection attempt that's still paging them finishes by itself
++        if (pageFd < 0) {
++            stopRestore();
++        }
+         if (isSocketBusy()) {
+             return;
+         }
+@@ -250,6 +303,20 @@ private slots:
+         }
+         std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] BlueZ: " << message.toStdString()
+                   << " (" << reason.toStdString() << ")" << std::endl;
++
++        // Link loss is BlueZ's to reconnect, and a local disconnect was asked for
++        if (reason != QLatin1String("org.bluez.Reason.Remote")) {
++            return;
++        }
++
++        // The control channel can close before or after BlueZ reports the disconnection
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        const Packets::AudioSource::Info source = currentSource.isValid ? currentSource
++            : (now - sourceAtDropAt < 5000 ? sourceAtDrop : Packets::AudioSource::Info());
++        const bool otherHadAudio = source.isValid && source.type != Packets::AudioSource::NONE &&
++                                   source.deviceMac != localMac;
++        const bool deviceJoined = newPeerAt != 0 && now - newPeerAt < 10000;
++        onAirPodsDroppedThisMachine(otherHadAudio, deviceJoined);
+     }
+ 
+     void onStateChanged(QBluetoothSocket::SocketState state) {
+@@ -305,15 +372,18 @@ private slots:
+     }
+ 
+ private:
++    bool isLocalMac(const QByteArray &mac) const {
++        QByteArray reversed = mac;
++        std::reverse(reversed.begin(), reversed.end());
++        return mac == localMac || reversed == localMac;
++    }
++
+     QString describeDevice(const QByteArray &mac) const {
+         QStringList octets;
+         for (const char byte : mac) {
+             octets << QString("%1").arg(static_cast<quint8>(byte), 2, 16, QLatin1Char('0')).toUpper();
+         }
+-        QByteArray reversed = mac;
+-        std::reverse(reversed.begin(), reversed.end());
+-        const bool local = mac == localMac || reversed == localMac;
+-        return octets.join(':') + (local ? " (this machine)" : "");
++        return octets.join(':') + (isLocalMac(mac) ? " (this machine)" : "");
+     }
+ 
+     // Runs of readable text in a routing message, such as "audioRoutingSetOwnershipToFalse"
+@@ -338,7 +408,8 @@ private:
+ 
+     // Only talk to the AirPods while they're connected to this machine. Opening the control channel
+     // to AirPods that aren't connected here pages them, and they can drop the device they're playing
+-    // from to answer, so only a handoff, when something here starts playing to them, connects them.
++    // from to answer. So only two things connect them: a handoff, when something here starts playing
++    // to them, and reconnecting after they dropped this machine without another device taking them.
+     void watchBluez() {
+         const bool watching = QDBusConnection::systemBus().connect(
+             Bluez::SERVICE, QString(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+@@ -369,6 +440,10 @@ private:
+         const qint64 now = QDateTime::currentMSecsSinceEpoch();
+         handshakeTimer->stop();
+         aacpReady = false;
++        if (currentSource.isValid) {
++            sourceAtDrop = currentSource;
++            sourceAtDropAt = now;
++        }
+         currentSource = Packets::AudioSource::Info();
+         shouldReclaimOnNone = false;
+ 
+@@ -438,6 +513,247 @@ private:
+         }
+     }
+ 
++    // The AirPods ended the link themselves. Taking one bud out does that, and they stay with
++    // whatever else they're connected to, so this machine has to connect them again. If another
++    // device joined or was playing as they dropped it, that device took them, so leave them there.
++    void onAirPodsDroppedThisMachine(bool otherHadAudio, bool deviceJoined) {
++        const qint64 now = QDateTime::currentMSecsSinceEpoch();
++        stopRestore();
++
++        if (deviceJoined || otherHadAudio) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Another device "
++                      << (deviceJoined ? "connected to" : "was playing on")
++                      << " the AirPods as they dropped this machine - leaving them with it" << std::endl;
++            return;
++        }
++
++        if (restoredAt != 0 && now - restoredAt < RESTORE_STABLE_MS) {
++            restoredAt = 0;
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods dropped this machine again "
++                      << "right after it reconnected - not reconnecting until something plays here" << std::endl;
++            return;
++        }
++
++        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods dropped this machine and "
++                  << "no other device took them - reconnecting" << std::endl;
++        startRestore(2000);
++    }
++
++    // Keeps paging the AirPods until they answer or RESTORE_WINDOW_MS passes
++    void startRestore(int delay) {
++        if (restoreUntil != 0) {
++            return;
++        }
++        restoreStartedAt = QDateTime::currentMSecsSinceEpoch();
++        restoreUntil = restoreStartedAt + RESTORE_WINDOW_MS;
++        restoreAttempts = 0;
++        scheduleRestore(delay);
++    }
++
++    void scheduleRestore(int delay) {
++        if (restoreTimer) {
++            return;
++        }
++        restoreTimer = new QTimer(this);
++        restoreTimer->setSingleShot(true);
++        connect(restoreTimer, &QTimer::timeout, this, [this]() {
++            restoreTimer->deleteLater();
++            restoreTimer = nullptr;
++            attemptRestore();
++        });
++        restoreTimer->start(delay);
++    }
++
++    // The AirPods don't answer while a bud is out, and a bud usually goes back in soon, so try
++    // again 5 seconds after each failed attempt for RESTORE_FAST_MS, then every 25 seconds.
++    void attemptRestore() {
++        if (restoreUntil == 0) {
++            return;
++        }
++        if (Bluez::isConnected(bluezDevicePath())) {
++            stopRestore();
++            return;
++        }
++        if (QDateTime::currentMSecsSinceEpoch() >= restoreUntil) {
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Stopped trying to reconnect to the AirPods - "
++                      << "playing something here will connect them" << std::endl;
++            stopRestore();
++            return;
++        }
++
++        restoreAttempts++;
++        std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Reconnecting to the AirPods (attempt "
++                  << restoreAttempts << ")" << std::endl;
++        // Joins a page a handoff already started
++        pageAirPods([this](int error) {
++            if (restoreUntil == 0) {
++                return;
++            }
++            const qint64 now = QDateTime::currentMSecsSinceEpoch();
++            if (error != 0) {
++                const int delay = now - restoreStartedAt < RESTORE_FAST_MS ? 5000 : 25000;
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods didn't answer ("
++                          << std::strerror(error) << ") - trying again in " << delay / 1000 << "s" << std::endl;
++                scheduleRestore(delay);
++                return;
++            }
++
++            stopRestore();
++            restoredAt = now;
++            // A handoff waiting on the same page connects A2DP itself
++            if (handoffPending) {
++                return;
++            }
++            // Something may have started playing while they were away
++            if (media->mediaPlayingToAirPods()) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Reconnected to the AirPods - "
++                          << "handing them the audio playing here" << std::endl;
++                handoffFailedAt = 0;
++                startHandoff();
++                return;
++            }
++            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Reconnected to the AirPods - connecting A2DP" << std::endl;
++            connectA2dpAfterRestore(5);
++        });
++    }
++
++    void stopRestore() {
++        restoreUntil = 0;
++        if (restoreTimer) {
++            restoreTimer->stop();
++            restoreTimer->deleteLater();
++            restoreTimer = nullptr;
++        }
++    }
++
++    // Brings audio back without claiming the AirPods; that only happens when something plays here
++    void connectA2dpAfterRestore(int attemptsLeft) {
++        const QString path = bluezDevicePath();
++        if (path.isEmpty()) {
++            return;
++        }
++        QDBusMessage call = QDBusMessage::createMethodCall(Bluez::SERVICE, path, Bluez::DEVICE_INTERFACE, "ConnectProfile");
++        call << Bluez::A2DP_SINK_UUID;
++        auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(call, 30000), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, attemptsLeft](QDBusPendingCallWatcher *finished) {
++            finished->deleteLater();
++            const QDBusPendingReply<> reply = *finished;
++            if (!reply.isError() || reply.error().name() == QLatin1String("org.bluez.Error.AlreadyConnected")) {
++                return;
++            }
++            // BlueZ refuses while it's connecting the control channel over the same link
++            if (reply.error().name() == QLatin1String("org.bluez.Error.InProgress") && attemptsLeft > 1) {
++                QTimer::singleShot(1000, this, [this, attemptsLeft]() {
++                    if (Bluez::isConnected(bluezDevicePath())) {
++                        connectA2dpAfterRestore(attemptsLeft - 1);
++                    }
++                });
++                return;
++            }
++            std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] Failed to connect A2DP after reconnecting: "
++                      << reply.error().message().toStdString() << std::endl;
++        });
++    }
++
++    // Brings up the link to the AirPods by opening an L2CAP channel to their SDP server. Asking
++    // BlueZ to connect instead leaves the device busy for up to 40 seconds when the AirPods don't
++    // answer: BlueZ then tries an LE connection, and refuses every other connection until it ends.
++    // done gets 0 or an errno value; a call while a page is under way waits for that page.
++    void pageAirPods(std::function<void(int)> done) {
++        pageWaiters << std::move(done);
++        if (pageFd >= 0) {
++            return;
++        }
++
++        const int fd = ::socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, BTPROTO_L2CAP);
++        if (fd < 0) {
++            const int error = errno;
++            const auto waiters = std::exchange(pageWaiters, {});
++            QTimer::singleShot(0, this, [waiters, error]() {
++                for (const auto &waiter : waiters) {
++                    waiter(error);
++                }
++            });
++            return;
++        }
++
++        L2capAddress address{};
++        address.family = AF_BLUETOOTH;
++        address.psm = qToLittleEndian<quint16>(0x0001);
++        const QByteArray mac = QByteArray::fromHex(QString(airpodsMac).remove(':').toLatin1());
++        for (int i = 0; i < 6 && i < mac.size(); ++i) {
++            address.bdaddr[i] = static_cast<quint8>(mac.at(mac.size() - 1 - i));
++        }
++
++        pageFd = fd;
++        if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
++            QTimer::singleShot(0, this, [this]() { finishPage(0); });
++            return;
++        }
++        if (errno != EINPROGRESS) {
++            const int error = errno;
++            QTimer::singleShot(0, this, [this, error]() { finishPage(error); });
++            return;
++        }
++
++        // The socket becomes readable or writable once the connection completes or fails
++        pageReadNotifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
++        pageWriteNotifier = new QSocketNotifier(fd, QSocketNotifier::Write, this);
++        connect(pageReadNotifier, &QSocketNotifier::activated, this, &AirPodsHandoff::onPageSocketReady);
++        connect(pageWriteNotifier, &QSocketNotifier::activated, this, &AirPodsHandoff::onPageSocketReady);
++        QTimer::singleShot(20000, pageReadNotifier, [this]() { finishPage(ETIMEDOUT); });
++    }
++
++    void onPageSocketReady() {
++        int error = 0;
++        socklen_t length = sizeof(error);
++        if (::getsockopt(pageFd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
++            error = errno;
++        }
++        finishPage(error);
++    }
++
++    void finishPage(int error) {
++        if (pageFd < 0) {
++            return;
++        }
++        // This can run from the notifiers' own signal, so they can't be deleted here
++        for (QSocketNotifier *notifier : {pageReadNotifier, pageWriteNotifier}) {
++            if (notifier) {
++                notifier->setEnabled(false);
++                notifier->deleteLater();
++            }
++        }
++        pageReadNotifier = nullptr;
++        pageWriteNotifier = nullptr;
++
++        const int fd = pageFd;
++        pageFd = -1;
++        if (error != 0) {
++            ::close(fd);
++        } else {
++            // Keep the channel open while BlueZ connects the profiles, or the link goes idle and drops
++            closeLink();
++            linkFd = fd;
++            QTimer::singleShot(15000, this, [this, fd]() {
++                if (linkFd == fd) {
++                    closeLink();
++                }
++            });
++        }
++
++        for (const auto &waiter : std::exchange(pageWaiters, {})) {
++            waiter(error);
++        }
++    }
++
++    void closeLink() {
++        if (linkFd >= 0) {
++            ::close(linkFd);
++            linkFd = -1;
++        }
++    }
++
+     void closeSocket() {
+         if (!socket) {
+             return;
+@@ -495,8 +811,27 @@ private:
+ 
+         media->refreshAudioDevice();
+         if (!media->hasCard()) {
+-            std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] No audio profile connected - connecting A2DP" << std::endl;
+-            connectAudioProfile();
++            if (Bluez::isConnected(bluezDevicePath())) {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] No audio profile connected - connecting A2DP" << std::endl;
++                connectAudioProfile();
++            } else {
++                std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods aren't connected here - connecting them" << std::endl;
++                pageAirPods([this](int error) {
++                    if (!handoffPending) {
++                        return;
++                    }
++                    if (error != 0) {
++                        std::cerr << "[" << getTimestamp().toStdString() << "] [Handoff] The AirPods didn't answer ("
++                                  << std::strerror(error) << ") - trying again until they do" << std::endl;
++                        abandonHandoff();
++                        // They don't answer while a bud is out; keep paging so they come back here
++                        startRestore(5000);
++                        return;
++                    }
++                    std::cout << "[" << getTimestamp().toStdString() << "] [Handoff] Connected to them - connecting A2DP" << std::endl;
++                    connectAudioProfile();
++                });
++            }
+             if (!handoffPending) {
+                 return;
+             }
+@@ -673,6 +1008,25 @@ private:
+     qint64 sessionStartedAt = 0;  // When the current session completed the handshake, or 0
+     QTimer *reconnectTimer = nullptr;  // Timer for reconnection attempts
+     QTimer *handshakeTimer = nullptr;
++    QSet<QByteArray> peers;  // The other devices the AirPods last said they're connected to
++    bool peersKnown = false;  // Whether this session has had a list of connected devices yet
++    qint64 newPeerAt = 0;  // When a device last joined the AirPods during this session
++    Packets::AudioSource::Info sourceAtDrop;  // The audio source when the control channel last closed
++    qint64 sourceAtDropAt = 0;
++    QTimer *restoreTimer = nullptr;
++    qint64 restoreStartedAt = 0;
++    qint64 restoreUntil = 0;  // When to stop reconnecting after the AirPods dropped this machine, or 0
++    int restoreAttempts = 0;
++    qint64 restoredAt = 0;  // When reconnecting after a drop last succeeded
++    static constexpr qint64 RESTORE_WINDOW_MS = 10 * 60 * 1000;
++    static constexpr qint64 RESTORE_FAST_MS = 2 * 60 * 1000;
++    // A reconnected link the AirPods end sooner than this means they don't want this machine now
++    static constexpr qint64 RESTORE_STABLE_MS = 60000;
++    int pageFd = -1;  // L2CAP socket paging the AirPods
++    int linkFd = -1;  // L2CAP channel holding a new link up while BlueZ connects the profiles
++    QSocketNotifier *pageReadNotifier = nullptr;
++    QSocketNotifier *pageWriteNotifier = nullptr;
++    QList<std::function<void(int)>> pageWaiters;
+ };
+ 
+ int main(int argc, char *argv[]) {
+diff --git a/packets.h b/packets.h
+index ac56c4f..11a6e23 100644
+--- a/packets.h
++++ b/packets.h
+@@ -35,8 +35,8 @@ namespace Packets {
+ 
+         struct Info {
+             QByteArray deviceMac;
+-            Type type;
+-            bool isValid;
++            Type type = NONE;
++            bool isValid = false;
+         };
+ 
+         inline Info parse(const QByteArray &data) {
