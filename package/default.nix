@@ -250,7 +250,7 @@ rec {
       substituteInPlace src/nixos-anywhere.sh \
         --replace-fail 'declare -a sshArgs=("-o" "IdentitiesOnly=yes" "-i" "$tempDir/nixos-anywhere" "-o" "UserKnownHostsFile=/dev/null" "-o" "StrictHostKeyChecking=no")' \
         'declare -a sshArgs=("-o" "IdentitiesOnly=yes" "-i" "$tempDir/nixos-anywhere")' \
-        --replace-fail '  if [[ ''${isInstaller} == "y" ]]; then
+        --replace-fail '  if [[ ''${isInstaller} == "y" ]] && [[ ''${forceKexec} != "true" ]]; then
     return
   fi
 ' ""
