@@ -4,15 +4,7 @@ let
 
   powerprofilesctl = getExe' pkgs.power-profiles-daemon "powerprofilesctl";
 
-  # ZFS 2.4.4 doesn't support Linux 7.3 yet. Backport the upstream 7.3
-  # compatibility changes (openzfs/zfs#19082) until nixpkgs ships a release
-  # that includes them.
   linuxPackages = pkgs.linuxPackages_latest;
-  zfsModule = linuxPackages.zfs_2_4.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ../package/zfs/linux-7.3.patch ];
-    configureFlags = (old.configureFlags or [ ]) ++ [ "--enable-linux-experimental" ];
-    meta = old.meta // { broken = false; };
-  });
 
   # Patch only typec_ucsi so the kernel still comes from the binary cache.
   # The fix is upstream from Linux 7.4 (torvalds/linux@2542613).
@@ -61,7 +53,6 @@ in
 
   boot = {
     kernelPackages = linuxPackages;
-    zfs.modulePackage = zfsModule;
     extraModulePackages = [ ucsiModule ];
 
     # KIOXIA Exceria Basic (1e0f:003b, fw A1RA0104) has repeatedly failed with
