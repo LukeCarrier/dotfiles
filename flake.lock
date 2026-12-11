@@ -864,6 +864,26 @@
         "type": "github"
       }
     },
+    "mitos": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs-unstable"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796994981,
+        "narHash": "sha256-5z3g3vPB1JQVZJuXkQ7H+q6YL0jwDcjL5FsEBjACtS0=",
+        "owner": "mitos-editor",
+        "repo": "mitos",
+        "rev": "51e12b3564fa1f046871fd1579089bcb02425393",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mitos-editor",
+        "repo": "mitos",
+        "type": "github"
+      }
+    },
     "naersk": {
       "inputs": {
         "fenix": "fenix",
@@ -1509,6 +1529,7 @@
         "home-manager": "home-manager",
         "impermanence": "impermanence",
         "lanzaboote": "lanzaboote",
+        "mitos": "mitos",
         "niri": "niri",
         "niri-float-sticky": "niri-float-sticky",
         "nirivana": "nirivana",

@@ -109,12 +109,12 @@ in
         cntr
         flamegraph
         git
-        helix
         just
         home-manager
         hydra-check
         jjui
         jujutsu
+        mitos
         nh
         nil
         nixd
@@ -129,10 +129,10 @@ in
       toolVersionsCmds = ''
         printf "age %s\n" "$(${getExe age} --version 2>&1 | head -n 1)"
         ${getExe git} --version
-        ${getExe helix} --version
         ${getExe jjui} --version
         ${getExe jujutsu} --version
         printf "home-manager %s\n" "$(${getExe home-manager} --version)"
+        ${getExe mitos} --version
         ${getExe nh} --version
         ${getExe hydra-check} --version
         ${getExe nil} --version 2>&1 | head -n 1
@@ -159,12 +159,12 @@ in
         age
         flamegraph
         git
-        helix
         home-manager
         hydra-check
         jjui
         jujutsu
         just
+        mitos
         nh
         nil
         nixd

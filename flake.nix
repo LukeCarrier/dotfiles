@@ -95,6 +95,10 @@
       inputs.nixpkgs.follows = "nixpkgs-unstable";
       inputs.rust-overlay.follows = "rust-overlay";
     };
+    mitos = {
+      url = "github:mitos-editor/mitos";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+    };
     niri = {
       url = "github:epireyn/niri-flake";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
@@ -204,6 +208,7 @@
       home-manager,
       impermanence,
       lanzaboote,
+      mitos,
       niri,
       nirivana,
       niri-float-sticky,
@@ -263,6 +268,7 @@
                 ];
               });
             })
+            mitos.overlays.default
             niri.overlays.niri
             nix-vscode-extensions.overlays.default
             nur.overlays.default
