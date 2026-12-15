@@ -268,6 +268,8 @@ rec {
 
   rift = callPackage ./rift { };
 
+  sheets-cli = callPackage ./sheets-cli { };
+
   stklos = callPackage ./stklos { };
 
   toon-cli = callPackage ./toon-cli { };

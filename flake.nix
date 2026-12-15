@@ -403,6 +403,7 @@
                 obsbot-camera-control = callPackage' ./package/obsbot-camera-control { };
                 onepassword-tools = callPackage' ./package/onepassword-tools { };
                 rift = callPackage' ./package/rift { };
+                sheets-cli = callPackage' ./package/sheets-cli { };
                 stklos = callPackage' ./package/stklos { };
                 toon-cli = callPackage' ./package/toon-cli { };
                 wireloom-cli = callPackage' ./package/wireloom-cli { };
@@ -432,6 +433,7 @@
                   nx-tools
                   onepassword-tools
                   rift
+                  sheets-cli
                   stklos
                   toon-cli
                   wireloom-cli
