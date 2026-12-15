@@ -24,7 +24,7 @@ in
       font-family-bold = "${primaryFont} Bold";
       font-family-italic = "${primaryFont} Italic";
       font-family-bold-italic = "${primaryFont} Bold Italic";
-      font-size = 12;
+      font-size = 10;
 
       theme = "TokyoNight Storm";
 
