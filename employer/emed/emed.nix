@@ -115,6 +115,7 @@ in
   ++ (with pkgs; [
     github-cli-tools
     nx-tools
+    sheets-cli
 
     crane
     skopeo
