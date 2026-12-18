@@ -368,6 +368,7 @@
                   # niri-wm/niri#4382: column navigation with trackpoint swipe gestures.
                   ./package/niri/focus-ring-shaders.patch
                   ./package/niri/pr-4382.patch
+                  ./package/niri/minimize-windows.patch
                 ];
               });
               vicinae = vicinae.packages.${system}.default.override {

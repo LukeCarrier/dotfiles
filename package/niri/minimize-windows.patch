@@ -1,0 +1,717 @@
+diff --git a/src/a11y.rs b/src/a11y.rs
+index a81afe6e..d7b0c349 100644
+--- a/src/a11y.rs
++++ b/src/a11y.rs
+@@ -193,7 +193,18 @@ impl Niri {
+             // MRU node between Group and Button, which seems to work fine.
+             if update_mru_selection {
+                 if let Some(id) = self.a11y.mru_selection {
+-                    if let Some((_, mapped)) = self.layout.windows().find(|(_, m)| m.id() == id) {
++                    if let Some(mapped) = self
++                        .layout
++                        .windows()
++                        .find(|(_, m)| m.id() == id)
++                        .map(|(_, m)| m)
++                        .or_else(|| {
++                            self.minimized_windows
++                                .values()
++                                .find(|m| m.mapped.id() == id)
++                                .map(|m| &m.mapped)
++                        })
++                    {
+                         with_toplevel_role(mapped.toplevel(), |role| {
+                             let mut title = role.title.as_deref().unwrap_or("Unknown").to_owned();
+                             // Change title on match to ensure we announce same-titled windows.
+diff --git a/src/handlers/compositor.rs b/src/handlers/compositor.rs
+index 379e824a..a380bf0a 100644
+--- a/src/handlers/compositor.rs
++++ b/src/handlers/compositor.rs
+@@ -367,6 +367,20 @@ impl CompositorHandler for State {
+                 return;
+             }
+ 
++            if let Entry::Occupied(entry) = self.niri.minimized_windows.entry(surface.clone()) {
++                let window = entry.get().mapped.window.clone();
++                window.on_commit();
++
++                if !is_mapped(surface) {
++                    let minimized = entry.remove();
++                    self.niri.window_mru_ui.remove_window(minimized.mapped.id());
++                    self.add_default_dmabuf_pre_commit_hook(surface);
++                    let unmapped = Unmapped::new(window);
++                    self.niri.unmapped_windows.insert(surface.clone(), unmapped);
++                }
++                return;
++            }
++
+             // This is a commit of a non-toplevel root.
+ 
+             // This might be a popup.
+@@ -398,6 +412,11 @@ impl CompositorHandler for State {
+             return;
+         }
+ 
++        if let Some(minimized) = self.niri.minimized_windows.get(&root_surface) {
++            minimized.mapped.window.on_commit();
++            return;
++        }
++
+         // This might be a popup unsync subsurface.
+         if let Some(popup) = self.niri.popups.find_popup(&root_surface) {
+             if let Some(output) = self.output_for_popup(&popup) {
+diff --git a/src/handlers/mod.rs b/src/handlers/mod.rs
+index 6a50eae0..5a9d2e59 100644
+--- a/src/handlers/mod.rs
++++ b/src/handlers/mod.rs
+@@ -539,12 +539,16 @@ impl ForeignToplevelHandler for State {
+             self.niri.layout.activate_window(&window);
+             self.niri.layer_shell_on_demand_focus = None;
+             self.niri.queue_redraw_all();
++        } else {
++            self.unminimize_window(&wl_surface);
+         }
+     }
+ 
+     fn close(&mut self, wl_surface: WlSurface) {
+         if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
+             mapped.toplevel().send_close();
++        } else if let Some(minimized) = self.niri.minimized_windows.get(&wl_surface) {
++            minimized.mapped.toplevel().send_close();
+         }
+     }
+ 
+@@ -822,6 +826,8 @@ impl XdgActivationHandler for State {
+                         }
+                     }
+                 }
++            } else if self.niri.minimized_windows.contains_key(&surface) {
++                self.unminimize_window(&surface);
+             } else if let Some(unmapped) = self.niri.unmapped_windows.get_mut(&surface) {
+                 unmapped.activation_token_data = Some(token_data);
+             }
+diff --git a/src/handlers/xdg_shell.rs b/src/handlers/xdg_shell.rs
+index d553e3b0..b4a08b48 100644
+--- a/src/handlers/xdg_shell.rs
++++ b/src/handlers/xdg_shell.rs
+@@ -546,12 +546,33 @@ impl XdgShellHandler for State {
+                     toplevel.send_configure();
+                 }
+             }
++        } else if self
++            .niri
++            .minimized_windows
++            .contains_key(toplevel.wl_surface())
++        {
++            if let Some(window) = self.unminimize_window(toplevel.wl_surface()) {
++                if let Some((mapped, _)) = self
++                    .niri
++                    .layout
++                    .find_window_and_output_mut(toplevel.wl_surface())
++                {
++                    mapped.set_needs_configure();
++                }
++                self.niri.layout.set_maximized(&window, true);
++            } else {
++                toplevel.send_configure();
++            }
+         } else {
+             error!("couldn't find the toplevel in maximize_request()");
+             toplevel.send_configure();
+         }
+     }
+ 
++    fn minimize_request(&mut self, toplevel: ToplevelSurface) {
++        self.minimize_window(&toplevel);
++    }
++
+     fn unmaximize_request(&mut self, toplevel: ToplevelSurface) {
+         if let Some((mapped, _)) = self
+             .niri
+@@ -665,6 +686,12 @@ impl XdgShellHandler for State {
+                     toplevel.send_configure();
+                 }
+             }
++        } else if self
++            .niri
++            .minimized_windows
++            .contains_key(toplevel.wl_surface())
++        {
++            toplevel.send_configure();
+         } else {
+             error!("couldn't find the toplevel in unmaximize_request()");
+             toplevel.send_configure();
+@@ -757,6 +784,23 @@ impl XdgShellHandler for State {
+                     toplevel.send_configure();
+                 }
+             }
++        } else if self
++            .niri
++            .minimized_windows
++            .contains_key(toplevel.wl_surface())
++        {
++            if let Some(window) = self.unminimize_window(toplevel.wl_surface()) {
++                if let Some((mapped, _)) = self
++                    .niri
++                    .layout
++                    .find_window_and_output_mut(toplevel.wl_surface())
++                {
++                    mapped.set_needs_configure();
++                }
++                self.niri.layout.set_fullscreen(&window, true);
++            } else {
++                toplevel.send_configure();
++            }
+         } else {
+             error!("couldn't find the toplevel in fullscreen_request()");
+             toplevel.send_configure();
+@@ -875,6 +919,12 @@ impl XdgShellHandler for State {
+                     toplevel.send_configure();
+                 }
+             }
++        } else if self
++            .niri
++            .minimized_windows
++            .contains_key(toplevel.wl_surface())
++        {
++            toplevel.send_configure();
+         } else {
+             error!("couldn't find the toplevel in unfullscreen_request()");
+             toplevel.send_configure();
+@@ -892,6 +942,15 @@ impl XdgShellHandler for State {
+             return;
+         }
+ 
++        if let Some(minimized) = self.niri.minimized_windows.remove(surface.wl_surface()) {
++            self.niri.window_mru_ui.remove_window(minimized.mapped.id());
++            let surface = surface.wl_surface();
++            if surface.is_alive() {
++                self.add_default_dmabuf_pre_commit_hook(surface);
++            }
++            return;
++        }
++
+         let win_out = self
+             .niri
+             .layout
+@@ -1491,6 +1550,14 @@ impl State {
+                     self.niri.queue_redraw(&output);
+                 }
+             }
++        } else if let Some(minimized) = self
++            .niri
++            .minimized_windows
++            .get_mut(toplevel.wl_surface())
++        {
++            minimized
++                .mapped
++                .recompute_window_rules(window_rules, self.niri.is_at_startup);
+         }
+     }
+ }
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index e2c5f094..ef30bdcb 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -1274,6 +1274,8 @@ impl State {
+                 let id = MappedId::specific(id);
+                 if let Some(window) = self.niri.find_window_by_id(id) {
+                     self.focus_window(&window);
++                } else if let Some(surface) = self.niri.find_minimized_surface_by_id(id) {
++                    self.unminimize_window(&surface);
+                 }
+             }
+             Action::FocusWindowInColumn(index) => {
+@@ -2866,6 +2868,8 @@ impl State {
+                             if let Some(tl) = w.toplevel() {
+                                 tl.send_close();
+                             }
++                        } else if let Some(mapped) = self.niri.find_minimized_mapped_by_id(id) {
++                            mapped.toplevel().send_close();
+                         }
+                     }
+                 }
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index bba9f415..66cd9f8a 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -505,6 +505,17 @@ pub struct RemovedTile<W: LayoutElement> {
+     is_floating: bool,
+ }
+ 
++impl<W: LayoutElement> RemovedTile<W> {
++    pub fn into_parts(self) -> (W, ColumnWidth, bool, bool) {
++        (
++            self.tile.into_window(),
++            self.width,
++            self.is_full_width,
++            self.is_floating,
++        )
++    }
++}
++
+ /// Whether to activate a newly added window.
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub enum ActivateWindow {
+diff --git a/src/layout/tile.rs b/src/layout/tile.rs
+index 2ff84fa2..6d7376bb 100644
+--- a/src/layout/tile.rs
++++ b/src/layout/tile.rs
+@@ -714,6 +714,10 @@ impl<W: LayoutElement> Tile<W> {
+         &mut self.window
+     }
+ 
++    pub fn into_window(self) -> W {
++        self.window
++    }
++
+     pub fn sizing_mode(&self) -> SizingMode {
+         self.sizing_mode
+     }
+diff --git a/src/niri.rs b/src/niri.rs
+index 7a446e9f..a85ad948 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -62,7 +62,9 @@ use smithay::reexports::calloop::{
+     Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+ };
+ use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
+-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
++use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{
++    self, WmCapabilities,
++};
+ use smithay::reexports::wayland_protocols_misc::server_decoration as _server_decoration;
+ use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
+ use smithay::reexports::wayland_server::backend::{
+@@ -107,7 +109,7 @@ use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState, Sessi
+ use smithay::wayland::shell::kde::decoration::KdeDecorationState;
+ use smithay::wayland::shell::wlr_layer::{self, Layer, WlrLayerShellState};
+ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+-use smithay::wayland::shell::xdg::XdgShellState;
++use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
+ use smithay::wayland::shm::ShmState;
+ #[cfg(test)]
+ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+@@ -155,10 +157,12 @@ use crate::input::{
+ use crate::ipc::server::IpcServer;
+ use crate::layer::mapped::LayerSurfaceRenderElement;
+ use crate::layer::MappedLayer;
++use crate::layout::scrolling::ColumnWidth;
+ use crate::layout::tile::TileRenderElement;
+ use crate::layout::workspace::{Workspace, WorkspaceId};
+ use crate::layout::{
+-    HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
++    ActivateWindow, AddWindowTarget, HitType, Layout, LayoutElement as _,
++    LayoutElementRenderElement, MonitorRenderElement,
+ };
+ use crate::niri_render_elements;
+ use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
+@@ -189,6 +193,7 @@ use crate::ui::screen_transition::{self, ScreenTransition};
+ use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
+ use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
+ use crate::utils::spawning::{self, CHILD_DISPLAY, CHILD_ENV};
++use crate::utils::transaction::Transaction;
+ use crate::utils::vblank_throttle::VBlankThrottle;
+ use crate::utils::watcher::Watcher;
+ use crate::utils::xwayland::satellite::Satellite;
+@@ -264,6 +269,9 @@ pub struct Niri {
+     // Windows which don't have a buffer attached yet.
+     pub unmapped_windows: HashMap<WlSurface, Unmapped>,
+ 
++    // Windows hidden via xdg_toplevel.set_minimized.
++    pub minimized_windows: HashMap<WlSurface, MinimizedWindow>,
++
+     /// Layer surfaces which don't have a buffer attached yet.
+     pub unmapped_layer_surfaces: HashSet<WlSurface>,
+ 
+@@ -779,6 +787,14 @@ pub struct State {
+     pub spawner: spawning::Spawner,
+ }
+ 
++pub struct MinimizedWindow {
++    pub mapped: Mapped,
++    pub width: Option<niri_config::PresetSize>,
++    pub is_full_width: bool,
++    pub is_floating: bool,
++    pub workspace_id: Option<WorkspaceId>,
++}
++
+ impl State {
+     pub fn new(
+         config: Config,
+@@ -1207,15 +1223,126 @@ impl State {
+         self.niri.queue_redraw_all();
+     }
+ 
++    pub fn minimize_window(&mut self, toplevel: &ToplevelSurface) {
++        let surface = toplevel.wl_surface();
++        let Some((mapped, output)) = self.niri.layout.find_window_and_output(surface) else {
++            if self.niri.minimized_windows.contains_key(surface) {
++                toplevel.send_configure();
++            }
++            return;
++        };
++
++        let window = mapped.window.clone();
++        let output = output.cloned();
++        let id = mapped.id();
++        let workspace_id = self
++            .niri
++            .layout
++            .workspaces()
++            .find(|(_, _, ws)| ws.has_window(&window))
++            .map(|(_, _, ws)| ws.id());
++
++        self.niri
++            .stop_casts_for_target(CastTarget::Window { id: id.get() });
++
++        let transaction = Transaction::new();
++        let blocker = transaction.blocker();
++        self.backend.with_primary_renderer(|renderer| {
++            self.niri
++                .layout
++                .start_close_animation_for_window(renderer, &window, blocker);
++        });
++
++        let active_window = self.niri.layout.focus().map(|m| &m.window);
++        let was_active = active_window == Some(&window);
++
++        self.niri.window_mru_ui.remove_window(id);
++        let Some(removed) = self.niri.layout.remove_window(&window, transaction.clone()) else {
++            return;
++        };
++
++        let (mapped, width, is_full_width, is_floating) = removed.into_parts();
++        let width = match width {
++            ColumnWidth::Proportion(p) => Some(niri_config::PresetSize::Proportion(p)),
++            ColumnWidth::Fixed(f) => Some(niri_config::PresetSize::Fixed(f.round() as i32)),
++        };
++
++        toplevel.with_pending_state(|state| {
++            state.states.unset(xdg_toplevel::State::Activated);
++        });
++        toplevel.send_configure();
++
++        self.niri.minimized_windows.insert(
++            surface.clone(),
++            MinimizedWindow {
++                mapped,
++                width,
++                is_full_width,
++                is_floating,
++                workspace_id,
++            },
++        );
++
++        if !transaction.is_last() {
++            transaction.register_deadline_timer(&self.niri.event_loop);
++        }
++
++        if was_active {
++            self.maybe_warp_cursor_to_focus();
++        }
++
++        if let Some(output) = output {
++            self.niri.queue_redraw(&output);
++            self.niri.queue_redraw_mru_output();
++        }
++    }
++
++    pub fn unminimize_window(&mut self, surface: &WlSurface) -> Option<Window> {
++        let minimized = self.niri.minimized_windows.remove(surface)?;
++        let window = minimized.mapped.window.clone();
++        let target = minimized
++            .workspace_id
++            .filter(|&id| self.niri.layout.find_workspace_by_id(id).is_some())
++            .map(AddWindowTarget::Workspace)
++            .unwrap_or(AddWindowTarget::Auto);
++
++        let output = self
++            .niri
++            .layout
++            .add_window(
++                minimized.mapped,
++                target,
++                minimized.width,
++                None,
++                minimized.is_full_width,
++                minimized.is_floating,
++                ActivateWindow::Yes,
++            )
++            .cloned();
++
++        if let Some(output) = output {
++            self.niri.layout.start_open_animation_for_window(&window);
++            self.maybe_warp_cursor_to_focus();
++            self.niri.layer_shell_on_demand_focus = None;
++            self.niri.queue_redraw(&output);
++        }
++
++        Some(window)
++    }
++
+     pub fn confirm_mru(&mut self) {
+-        if let Some(window) = self.niri.close_mru(MruCloseRequest::Confirm) {
++        if let Some(id) = self.niri.close_mru(MruCloseRequest::Confirm) {
+             // focus_window() will warp the cursor to the window only when the keyboard focus is on
+             // the layout. However, right now the keyboard focus is still on the MRU (that we had
+             // just closed) since it's only updated at the end of the event loop cycle. Force-update
+             // the keyboard focus here to make cursor warping work.
+             self.update_keyboard_focus();
+ 
+-            self.focus_window(&window);
++            if let Some(window) = self.niri.find_window_by_id(id) {
++                self.focus_window(&window);
++            } else if let Some(surface) = self.niri.find_minimized_surface_by_id(id) {
++                self.unminimize_window(&surface);
++            }
+         }
+     }
+ 
+@@ -2954,6 +3081,7 @@ impl Niri {
+             sorted_outputs: Vec::default(),
+             output_state: HashMap::new(),
+             unmapped_windows: HashMap::new(),
++            minimized_windows: HashMap::new(),
+             unmapped_layer_surfaces: HashSet::new(),
+             mapped_layer_surfaces: HashMap::new(),
+             root_surface: HashMap::new(),
+@@ -4153,6 +4281,20 @@ impl Niri {
+             .map(|(_, m)| m.window.clone())
+     }
+ 
++    pub fn find_minimized_surface_by_id(&self, id: MappedId) -> Option<WlSurface> {
++        self.minimized_windows
++            .iter()
++            .find(|(_, m)| m.mapped.id() == id)
++            .map(|(surface, _)| surface.clone())
++    }
++
++    pub fn find_minimized_mapped_by_id(&self, id: MappedId) -> Option<&Mapped> {
++        self.minimized_windows
++            .values()
++            .find(|m| m.mapped.id() == id)
++            .map(|m| &m.mapped)
++    }
++
+     pub fn find_mapped_output_by_id(&self, id: MappedId) -> Option<(&Mapped, Option<&Output>)> {
+         let (mon, mapped) = self.layout.windows().find(|(_, m)| m.id() == id)?;
+         Some((mapped, mon.map(|mon| mon.output())))
+@@ -7814,6 +7956,12 @@ impl Niri {
+                 }
+             }
+ 
++            for minimized in self.minimized_windows.values_mut() {
++                minimized
++                    .mapped
++                    .recompute_window_rules(window_rules, self.is_at_startup);
++            }
++
+             let mut windows = vec![];
+             self.layout.with_windows_mut(|mapped, _| {
+                 if mapped.recompute_window_rules(window_rules, self.is_at_startup) {
+@@ -7904,14 +8052,13 @@ impl Niri {
+         self.notified_activity_this_iteration = true;
+     }
+ 
+-    pub fn close_mru(&mut self, close_request: MruCloseRequest) -> Option<Window> {
++    pub fn close_mru(&mut self, close_request: MruCloseRequest) -> Option<MappedId> {
+         if !self.window_mru_ui.is_open() {
+             return None;
+         }
+         self.queue_redraw_all();
+ 
+-        let id = self.window_mru_ui.close(close_request)?;
+-        self.find_window_by_id(id)
++        self.window_mru_ui.close(close_request)
+     }
+ 
+     pub fn cancel_mru(&mut self) {
+diff --git a/src/tests/floating.rs b/src/tests/floating.rs
+index 3ceedfd4..9c4a37f8 100644
+--- a/src/tests/floating.rs
++++ b/src/tests/floating.rs
+@@ -1364,3 +1364,89 @@ fn repeated_size_request() {
+         @""
+     );
+ }
++
++#[test]
++fn minimize_and_restore_floating() {
++    let (mut f, id, surface) = set_up();
++
++    f.niri().layout.toggle_window_floating(None);
++    f.double_roundtrip(id);
++
++    let mapped_id = f.niri().layout.windows().next().unwrap().1.id();
++    let _ = f.client(id).window(&surface).recent_configures();
++
++    // Minimize the floating window.
++    f.client(id).window(&surface).xdg_toplevel.set_minimized();
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 0);
++    assert_eq!(f.niri().minimized_windows.len(), 1);
++    assert!(
++        f.client(id).window(&surface).recent_configures().next().is_some(),
++        "minimize_request should send a configure"
++    );
++
++    // Restore via FocusWindow.
++    let minimized_surface = f.niri().find_minimized_surface_by_id(mapped_id).unwrap();
++    f.niri_state().unminimize_window(&minimized_surface);
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 1);
++    assert_eq!(f.niri().minimized_windows.len(), 0);
++    let (_, mapped) = f.niri().layout.windows().next().unwrap();
++    assert_eq!(mapped.id(), mapped_id);
++    assert!(mapped.is_floating());
++}
++
++#[test]
++fn minimize_and_destroy_floating() {
++    let (mut f, id, surface) = set_up();
++
++    f.niri().layout.toggle_window_floating(None);
++    f.double_roundtrip(id);
++
++    f.client(id).window(&surface).xdg_toplevel.set_minimized();
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 0);
++    assert_eq!(f.niri().minimized_windows.len(), 1);
++
++    // Destroy the toplevel while minimized (e.g. ending a screen share).
++    f.client(id).window(&surface).xdg_toplevel.destroy();
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 0);
++    assert_eq!(f.niri().minimized_windows.len(), 0);
++}
++
++#[test]
++fn minimize_shows_in_mru_and_confirm_restores() {
++    let (mut f, id, surface) = set_up();
++
++    f.niri().layout.toggle_window_floating(None);
++    f.double_roundtrip(id);
++
++    let mapped_id = f.niri().layout.windows().next().unwrap().1.id();
++
++    f.client(id).window(&surface).xdg_toplevel.set_minimized();
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 0);
++    assert_eq!(f.niri().minimized_windows.len(), 1);
++
++    let wmru = crate::ui::mru::WindowMru::new(f.niri());
++    assert!(!wmru.is_empty());
++
++    let output = f.niri().layout.active_output().unwrap().clone();
++    let clock = f.niri().clock.clone();
++    f.niri().window_mru_ui.open(clock, wmru, output);
++    assert_eq!(f.niri().window_mru_ui.current_window_id(), Some(mapped_id));
++
++    f.niri_state().confirm_mru();
++    f.double_roundtrip(id);
++
++    assert_eq!(f.niri().layout.windows().count(), 1);
++    assert_eq!(f.niri().minimized_windows.len(), 0);
++    let (_, mapped) = f.niri().layout.windows().next().unwrap();
++    assert_eq!(mapped.id(), mapped_id);
++}
+diff --git a/src/ui/mru.rs b/src/ui/mru.rs
+index 66503882..76814117 100644
+--- a/src/ui/mru.rs
++++ b/src/ui/mru.rs
+@@ -208,6 +208,8 @@ struct Thumbnail {
+ 
+     /// Focus timestamp, if any.
+     timestamp: Option<Duration>,
++    /// Whether the window is currently minimized.
++    is_minimized: bool,
+     /// Whether the window is on the current MRU workspace.
+     on_current_workspace: bool,
+     /// Whether the window is on the current MRU output.
+@@ -248,6 +250,7 @@ impl Thumbnail {
+         Self {
+             id: mapped.id(),
+             timestamp: mapped.get_focus_timestamp(),
++            is_minimized: false,
+             on_current_output: false,
+             on_current_workspace: false,
+             app_id,
+@@ -354,11 +357,13 @@ impl Thumbnail {
+ 
+         let s = Scale::from(scale);
+ 
++        let minimized_alpha = if self.is_minimized { 0.45 } else { 1. };
+         let preview_alpha = self
+             .open_animation
+             .as_ref()
+             .map_or(1., |a| a.clamped_value() as f32)
+-            .clamp(0., 1.);
++            .clamp(0., 1.)
++            * minimized_alpha;
+ 
+         let bob_y = if mapped.rules().baba_is_float == Some(true) {
+             bob_y
+@@ -596,8 +601,31 @@ impl WindowMru {
+             }
+         }
+ 
+-        thumbnails
+-            .sort_by(|Thumbnail { timestamp: t1, .. }, Thumbnail { timestamp: t2, .. }| t2.cmp(t1));
++        for minimized in niri.minimized_windows.values() {
++            let mut thumbnail =
++                Thumbnail::from_mapped(&minimized.mapped, niri.clock.clone(), config);
++            thumbnail.is_minimized = true;
++            if let Some(ws_id) = minimized.workspace_id {
++                if let Some((mon, ws_idx, _)) = niri
++                    .layout
++                    .workspaces()
++                    .find(|(_, _, ws)| ws.id() == ws_id)
++                {
++                    if let Some(mon) = mon {
++                        thumbnail.on_current_output = mon.output() == output;
++                        thumbnail.on_current_workspace =
++                            thumbnail.on_current_output && mon.active_workspace_idx() == ws_idx;
++                    }
++                }
++            }
++            thumbnails.push(thumbnail);
++        }
++
++        thumbnails.sort_by(|t1, t2| {
++            t1.is_minimized
++                .cmp(&t2.is_minimized)
++                .then_with(|| t2.timestamp.cmp(&t1.timestamp))
++        });
+ 
+         let current_id = thumbnails.first().map(|t| t.id);
+         Self {
+@@ -1590,7 +1618,11 @@ impl Inner {
+ 
+         for (thumbnail, geo) in self.thumbnails_in_view_render() {
+             let id = thumbnail.id;
+-            let Some((mapped, _)) = niri.find_mapped_output_by_id(id) else {
++            let Some(mapped) = niri
++                .find_mapped_output_by_id(id)
++                .map(|(m, _)| m)
++                .or_else(|| niri.find_minimized_mapped_by_id(id))
++            else {
+                 error!("window in the MRU must be present in the layout");
+                 continue;
+             };
+diff --git a/src/ui/mru/tests.rs b/src/ui/mru/tests.rs
+index 8e3d935f..e058335b 100644
+--- a/src/ui/mru/tests.rs
++++ b/src/ui/mru/tests.rs
+@@ -7,6 +7,7 @@ fn create_thumbnail() -> Thumbnail {
+     Thumbnail {
+         id: MappedId::next(),
+         timestamp: None,
++        is_minimized: false,
+         on_current_output: false,
+         on_current_workspace: false,
+         app_id: None,

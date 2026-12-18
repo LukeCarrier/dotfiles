@@ -811,10 +811,26 @@ in
             open-floating = true;
             open-focused = false;
           }
+          # Browser screen-sharing notification bars (Chromium/Chrome).
+          # Their "Hide" button sends xdg_toplevel.set_minimized, which niri
+          # does not implement, so park the bar under the top bar instead of
+          # the centre of the screen.
+          {
+            matches = [
+              { title = " is sharing (your screen|a window|a tab).*[.]$"; }
+            ];
+            open-floating = true;
+            open-focused = false;
+            block-out-from = "screencast";
+            default-floating-position = {
+              x = 0;
+              y = 6;
+              relative-to = "top";
+            };
+          }
           # PiP overlays
           {
             matches = [
-              { title = " is sharing your screen.$"; }
               { title = "^Live Caption$"; }
               { title = "^Picture-in-Picture$"; }
               {
