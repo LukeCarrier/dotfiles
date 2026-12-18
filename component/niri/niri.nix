@@ -623,7 +623,7 @@ in
                 {
                   name = "${mainMod}+${toString i}";
                   value = {
-                    action = focus-workspace i;
+                    action.focus-workspace = i;
                     hotkey-overlay.title = "Focus workspace ${toString i}";
                   };
                 }
