@@ -14,6 +14,7 @@
   nixos-hardware,
   nixpkgs-unstable,
   sops-nix,
+  throwparty,
   vicinae,
   pkgsForSystem,
   desktopBackground,
@@ -227,6 +228,7 @@ rec {
             nirivana
             nix-flatpak
             sops-nix
+            throwparty
             vicinae
             ;
         };
@@ -901,7 +903,7 @@ rec {
       };
       extraSpecialArgs = {
         inputs = {
-          inherit sops-nix;
+          inherit sops-nix throwparty;
         };
         inherit permittedInsecurePackages;
         gitConfig.user.signingKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdSgkw5KbsBb2bE658DYljtOSYXd5PWYShAqvQfVupW luke+id_ed25519_2025@carrier.family";

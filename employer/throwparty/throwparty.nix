@@ -1,10 +1,28 @@
-{ config, pkgs, ... }:
 {
+  config,
+  inputs,
+  pkgs,
+  ...
+}:
+{
+  imports = [ inputs.throwparty.homeManagerModules.subtunnel ];
+
+  programs.subtunnel = {
+    enable = true;
+    package = inputs.throwparty.packages.${pkgs.stdenv.hostPlatform.system}.subtunnel;
+    server = "subtunnel.throwparty.net:8443";
+    tokenFile = config.sops.secrets.subtunnel-token.path;
+  };
+
   home.packages = with pkgs; [
     github-cli-tools
   ];
 
   sops.secrets = {
+    subtunnel-token = {
+      format = "yaml";
+      key = "subtunnel/token";
+    };
     npmrc = {
       format = "yaml";
       key = "npm/rc";

@@ -174,6 +174,10 @@
         rust-overlay.follows = "rust-overlay-shim";
       };
     };
+    throwparty = {
+      url = "git+ssh://git@github.com/throwparty/nix";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+    };
     vicinae = {
       url = "github:vicinaehq/vicinae";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
@@ -227,6 +231,7 @@
       wezterm,
       wpaperd,
       tardy,
+      throwparty,
       vicinae,
       ...
     }:
@@ -504,6 +509,7 @@
         nixos-hardware
         nixpkgs-unstable
         sops-nix
+        throwparty
         vicinae
         pkgsForSystem
         desktopBackground
